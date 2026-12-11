@@ -1066,6 +1066,21 @@ async def send_to_user(target_username: str, payload: Dict[str, Any]) -> int:
     return sent
 
 
+async def push_profile_to_user(target_username: str, about_username: str) -> None:
+    """Trimite profilul (avatar, culoare, nume afisat) al lui `about_username` catre `target_username`,
+    ca sa apara corect in cereri de prietenie / lista de prieteni."""
+    if not target_username or not about_username:
+        return
+    prof = await asyncio.to_thread(get_user_profile, about_username)
+    if not prof:
+        return
+    await send_to_user(target_username, {
+        "type": "profile_response",
+        "username": about_username,
+        "profile": prof,
+    })
+
+
 async def _online_usernames_snapshot() -> List[str]:
     async with state_lock:
         unique: Dict[str, str] = {}
@@ -2018,6 +2033,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 status_res, exact_target = await asyncio.to_thread(db_send_friend_request, name, target_user)
                 if exact_target:
                     if status_res == "auto_accepted":
+                        await push_profile_to_user(exact_target, name)
+                        await push_profile_to_user(name, exact_target)
                         await send_to_user(exact_target, {
                             "type": "chat",
                             "id": uuid.uuid4().hex[:14],
@@ -2035,6 +2052,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                             "time": time_str,
                         })
                     elif status_res in ("sent", "already_pending"):
+                        await push_profile_to_user(exact_target, name)
                         await send_to_user(exact_target, {
                             "type": "chat",
                             "id": uuid.uuid4().hex[:14],
@@ -2050,6 +2068,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 target_user = friend_acc_m.group(1).strip()
                 exact_sender = await asyncio.to_thread(db_respond_friend_request, name, target_user, True)
                 if exact_sender:
+                    await push_profile_to_user(exact_sender, name)
                     await send_to_user(exact_sender, {
                         "type": "chat",
                         "id": uuid.uuid4().hex[:14],
