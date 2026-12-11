@@ -785,24 +785,78 @@ async def send_ping_http(payload: PingPayload):
 
 # ---------- WebSocket Realtime ----------
 
+
+
+def _resolve_message_for_delete(
+    conn: sqlite3.Connection,
+    clean_id: str,
+    sender_name: str,
+    fallback_room: str,
+    text_hint: str = "",
+    time_hint: str = "",
+):
+    """Caută mesajul în SQLite după ID; dacă e un mesaj vechi fără ID sincronizat, încearcă fallback după conținut/expeditor."""
+    row = conn.execute("SELECT * FROM messages WHERE id = ?", (clean_id,)).fetchone()
+    if row:
+        return row, False
+
+    room_code = (fallback_room or "GLOBAL-0001").strip().upper()
+    clean_hint = (text_hint or "").strip()
+    clean_time = (time_hint or "").strip()
+
+    if clean_hint:
+        # Caută mesaje trimise de același expeditor în cameră (sau oriunde dacă room_code e fallback)
+        if clean_time:
+            candidates = conn.execute(
+                """SELECT * FROM messages
+                   WHERE sender_lower = ? AND deleted = 0 AND text = ? AND time_str = ?
+                   ORDER BY created_at DESC, rowid DESC LIMIT 5""",
+                (sender_name.casefold(), clean_hint, clean_time),
+            ).fetchall()
+        else:
+            candidates = conn.execute(
+                """SELECT * FROM messages
+                   WHERE sender_lower = ? AND deleted = 0 AND text = ?
+                   ORDER BY created_at DESC, rowid DESC LIMIT 5""",
+                (sender_name.casefold(), clean_hint),
+            ).fetchall()
+
+        for cand in candidates:
+            if room_code in ("", "GLOBAL-0001") or cand["room_code"] == room_code:
+                return cand, True
+        if candidates:
+            return candidates[0], True
+
+    return None, False
+
 async def _handle_delete_message(
     websocket: WebSocket,
     sender_name: str,
     msg_id: str,
     fallback_room: str,
+    text_hint: str = "",
+    time_hint: str = "",
 ) -> None:
     clean_id = (msg_id or "").strip()
-    if not clean_id:
-        return
     room_code = (fallback_room or "GLOBAL-0001").strip().upper()
     now = time.time()
     found = False
     authorized = False
+    matched_by_fallback = False
+    resolved_id = clean_id or uuid.uuid4().hex[:14]
 
     with closing(db()) as conn, conn:
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (clean_id,)).fetchone()
+        row, matched_by_fallback = _resolve_message_for_delete(
+            conn=conn,
+            clean_id=clean_id,
+            sender_name=sender_name,
+            fallback_room=room_code,
+            text_hint=text_hint,
+            time_hint=time_hint,
+        )
         if row:
             found = True
+            resolved_id = row["id"]
             room_code = row["room_code"]
             if row["sender_lower"] == sender_name.casefold():
                 authorized = True
@@ -810,18 +864,27 @@ async def _handle_delete_message(
                     """UPDATE messages
                        SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
                        WHERE id = ?""",
-                    (sender_name, now, clean_id),
+                    (sender_name, now, resolved_id),
                 )
 
     if not found:
-        # Chiar dacă mesajul era doar local/efemer, transmitem evenimentul către clienți
-        await broadcast_all({
+        if not clean_id and not (text_hint or "").strip():
+            return
+        # Chiar dacă mesajul era doar local/efemer sau dinainte de sincronizare, transmitem evenimentul către clienți
+        event_payload = {
             "type": "message_deleted",
-            "message_id": clean_id,
+            "message_id": resolved_id,
             "room_code": room_code,
             "deleted_by": sender_name,
             "deleted_at": now,
-        })
+        }
+        if clean_id:
+            event_payload["requested_id"] = clean_id
+        if (text_hint or "").strip():
+            event_payload["text"] = text_hint.strip()
+        if (time_hint or "").strip():
+            event_payload["time"] = time_hint.strip()
+        await broadcast_all(event_payload)
         return
 
     if not authorized:
@@ -832,13 +895,21 @@ async def _handle_delete_message(
         })
         return
 
-    await broadcast_all({
+    event_payload = {
         "type": "message_deleted",
-        "message_id": clean_id,
+        "message_id": resolved_id,
         "room_code": room_code,
         "deleted_by": sender_name,
         "deleted_at": now,
-    })
+    }
+    if clean_id and clean_id != resolved_id:
+        event_payload["requested_id"] = clean_id
+    if matched_by_fallback and (text_hint or "").strip():
+        event_payload["text"] = text_hint.strip()
+    if (time_hint or "").strip():
+        event_payload["time"] = time_hint.strip()
+
+    await broadcast_all(event_payload)
 
 
 async def _handle_ping_event(
@@ -1032,9 +1103,23 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
 
             # 1. Ștergere mesaj în timp real
             if msg_type in ("delete_message", "message_delete"):
-                msg_id = str(data.get("message_id") or data.get("id") or "").strip()
+                msg_id = str(
+                    data.get("message_id")
+                    or data.get("id")
+                    or data.get("deleted_id")
+                    or ""
+                ).strip()
                 fb_room = str(data.get("room_code") or "GLOBAL-0001").strip().upper()
-                await _handle_delete_message(websocket, name, msg_id, fb_room)
+                text_hint = str(data.get("text") or data.get("clean_text") or "").strip()
+                time_hint = str(data.get("time") or "").strip()
+                await _handle_delete_message(
+                    websocket,
+                    name,
+                    msg_id,
+                    fb_room,
+                    text_hint=text_hint,
+                    time_hint=time_hint,
+                )
                 continue
 
             # 2. Ping pe chat sau către un utilizator
@@ -1206,4 +1291,3 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             clients.pop(websocket, None)
         print(f"{name} s-a deconectat ({session_id}). Sockets active: {len(clients)}")
         await _broadcast_presence()
-
