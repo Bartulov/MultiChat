@@ -212,4 +212,3 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
     finally:
         clients.pop(websocket, None)
         print(f"{name} s-a deconectat. Conectați: {len(clients)}")
-```[cite: 21, 22]
