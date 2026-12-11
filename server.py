@@ -380,6 +380,16 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_lower)")
 
+        # Creatorul camerei (singurul care poate schimba poza camerei)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS room_owners (
+                room_code TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                owner_lower TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )"""
+        )
+
         # Poza camerei (partajata de toti membrii)
         conn.execute(
             """CREATE TABLE IF NOT EXISTS room_avatars (
@@ -796,7 +806,43 @@ def db_add_room_members(username: str, room_codes: List[str]) -> List[str]:
             )
             if cur.rowcount > 0:
                 newly.append(rc)
+        for rc in room_codes:
+            if rc != "GLOBAL-0001":
+                _ensure_room_owner(conn, rc, username)
     return newly
+
+
+def _ensure_room_owner(conn, room_code: str, username: str) -> str:
+    """Creatorul = primul din camera: autorul celui mai vechi mesaj (camere vechi),
+    altfel cel mai vechi membru (sau utilizatorul curent daca camera e noua)."""
+    row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
+    if row:
+        return str(row["owner"])
+    owner = None
+    first_msg = conn.execute(
+        "SELECT sender_name FROM messages WHERE room_code = ? ORDER BY created_at ASC LIMIT 1",
+        (room_code,),
+    ).fetchone()
+    if first_msg:
+        owner = str(first_msg["sender_name"])
+    if not owner:
+        first_member = conn.execute(
+            "SELECT username FROM room_members WHERE room_code = ? ORDER BY joined_at ASC LIMIT 1",
+            (room_code,),
+        ).fetchone()
+        owner = str(first_member["username"]) if first_member else username
+    conn.execute(
+        "INSERT OR IGNORE INTO room_owners (room_code, owner, owner_lower, created_at) VALUES (?, ?, ?, ?)",
+        (room_code, owner, owner.casefold(), time.time()),
+    )
+    row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
+    return str(row["owner"]) if row else owner
+
+
+def db_get_room_owner(room_code: str) -> Optional[str]:
+    with closing(db()) as conn:
+        row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
+    return str(row["owner"]) if row else None
 
 
 def db_remove_room_member(username: str, room_code: str) -> None:
@@ -1461,7 +1507,8 @@ async def get_room_avatar(
     if not ROOM_CODE_RE.match(code):
         raise HTTPException(400, "Cod de cameră invalid.")
     avatar = await asyncio.to_thread(db_get_room_avatar, code)
-    return {"room_code": code, "avatar_b64": avatar}
+    owner = await asyncio.to_thread(db_get_room_owner, code)
+    return {"room_code": code, "avatar_b64": avatar, "owner": owner}
 
 
 @app.post("/messages/delete")
@@ -1966,6 +2013,16 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                     continue
                 if not await allow_ws_action(name.casefold(), "profile", max_calls=6, window_sec=15.0):
                     continue
+                room_owner = await asyncio.to_thread(db_get_room_owner, rc)
+                if not room_owner or room_owner.casefold() != name.casefold():
+                    current_av = await asyncio.to_thread(db_get_room_avatar, rc)
+                    await _send_safe(websocket, {
+                        "type": "room_avatar_denied",
+                        "room_code": rc,
+                        "owner": room_owner,
+                        "avatar_b64": current_av,
+                    })
+                    continue
                 raw_av = data.get("avatar_b64")
                 if isinstance(raw_av, str) and raw_av.strip():
                     clean_av = sanitize_media_b64(raw_av, MAX_AVATAR_B64, allowed_kinds={"image"})
@@ -1976,7 +2033,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 await asyncio.to_thread(db_set_room_avatar, rc, clean_av, name)
                 await broadcast_to_room(
                     rc,
-                    {"type": "room_avatar_updated", "room_code": rc, "avatar_b64": clean_av, "by": name},
+                    {"type": "room_avatar_updated", "room_code": rc, "avatar_b64": clean_av, "by": name, "owner": room_owner},
                 )
                 continue
 
