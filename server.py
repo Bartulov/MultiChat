@@ -10,9 +10,9 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 # Baza de date SQLite. Pe Render gratuit, setarea DB_PATH pe un disc persistent
@@ -34,19 +34,18 @@ MAX_AVATAR_B64 = 450_000
 MAX_BANNER_B64 = 2_400_000
 MAX_ATTACHMENT_B64 = 2_800_000
 MAX_HISTORY_PER_ROOM = 300
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 zile
 
 DEFAULT_BANNER_COLOR = "#1f2430"
 ALLOWED_GRADIENT_MODES = {"none", "static", "animated"}
 ALLOWED_GRADIENT_EFFECTS = {"smooth", "pulse", "wave", "aurora"}
 
-app = FastAPI(title="MultiChat Realtime Server", version="2.1.0")
+app = FastAPI(title="MultiChat Realtime Server", version="2.3.0")
 
 # Conexiuni active: websocket -> {"name": str, "session_id": str, "rooms": set[str], "connected_at": float}
 clients: Dict[WebSocket, Dict[str, Any]] = {}
-# Token-uri valide: token -> {"name": str, "created": float}
-tokens: Dict[str, Dict[str, Any]] = {}
-# Throttle autenticare: key_lower -> (count, first_fail_ts)
-failed_logins: Dict[str, tuple[int, float]] = {}
+# Rate limit WebSocket: user_lower -> {"chat": [timestamps], "ping": [timestamps], "profile": [timestamps]}
+ws_rate_state: Dict[str, Dict[str, List[float]]] = {}
 # Lock pentru sincronizare sigură în asyncio
 state_lock = asyncio.Lock()
 
@@ -54,8 +53,10 @@ state_lock = asyncio.Lock()
 # ---------- Baza de date ----------
 
 def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -70,6 +71,8 @@ def init_db() -> None:
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with closing(db()) as conn, conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,6 +127,43 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_room_time ON messages(room_code, created_at)")
 
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_lower TEXT NOT NULL,
+                username TEXT NOT NULL,
+                created REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_lower)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
+
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS login_attempts (
+                key_lower TEXT PRIMARY KEY,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                first_fail_ts REAL NOT NULL DEFAULT 0
+            )"""
+        )
+
+        # Tabel nou pentru persistarea prieteniilor și cererilor offline
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS friendships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_user TEXT NOT NULL,
+                from_lower TEXT NOT NULL,
+                to_user TEXT NOT NULL,
+                to_lower TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(from_lower, to_lower)
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_to ON friendships(to_lower, status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_from ON friendships(from_lower, status)")
+
 
 init_db()
 
@@ -132,6 +172,10 @@ init_db()
 
 def hash_password(password: str, salt: bytes) -> bytes:
     return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
 
 def clean_name(raw: str) -> str:
@@ -146,34 +190,139 @@ def clean_name(raw: str) -> str:
 
 def new_token(name: str) -> str:
     token = secrets.token_urlsafe(32)
-    tokens[token] = {"name": name, "created": time.time()}
+    t_hash = _hash_token(token)
+    now = time.time()
+    expires_at = now + TOKEN_TTL_SECONDS
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        conn.execute(
+            """INSERT INTO sessions (token_hash, user_lower, username, created, expires_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (t_hash, name.casefold(), name, now, expires_at),
+        )
     return token
 
 
 def resolve_token(token: Optional[str]) -> Optional[str]:
     if not token or not isinstance(token, str):
         return None
-    entry = tokens.get(token.strip())
-    if not entry:
+    cleaned = token.strip()
+    if not cleaned:
         return None
-    return entry["name"]
+    t_hash = _hash_token(cleaned)
+    now = time.time()
+    with closing(db()) as conn, conn:
+        row = conn.execute(
+            "SELECT username, expires_at FROM sessions WHERE token_hash = ?",
+            (t_hash,),
+        ).fetchone()
+        if not row:
+            return None
+        if float(row["expires_at"]) <= now:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (t_hash,))
+            return None
+        return str(row["username"])
 
 
-def check_throttle(key: str) -> None:
-    if key not in failed_logins:
+def extract_bearer_or_query_token(authorization: Optional[str], query_token: Optional[str] = None) -> Optional[str]:
+    if authorization and isinstance(authorization, str):
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    if query_token and isinstance(query_token, str) and query_token.strip():
+        return query_token.strip()
+    return None
+
+
+def require_auth_user(authorization: Optional[str], query_token: Optional[str] = None) -> str:
+    tok = extract_bearer_or_query_token(authorization, query_token)
+    user = resolve_token(tok)
+    if not user:
+        raise HTTPException(401, "Autentificare necesară (token invalid sau expirat).")
+    return user
+
+
+def revoke_token(token: Optional[str]) -> None:
+    if not token or not isinstance(token, str):
         return
-    count, start = failed_logins[key]
-    if time.time() - start > 60:
-        failed_logins.pop(key, None)
-    elif count >= 5:
+    t_hash = _hash_token(token.strip())
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (t_hash,))
+
+
+def _check_single_throttle(conn: sqlite3.Connection, key: str, max_attempts: int, now: float) -> None:
+    row = conn.execute(
+        "SELECT fail_count, first_fail_ts FROM login_attempts WHERE key_lower = ?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return
+    count = int(row["fail_count"])
+    start = float(row["first_fail_ts"])
+    if now - start > 60:
+        conn.execute("DELETE FROM login_attempts WHERE key_lower = ?", (key,))
+    elif count >= max_attempts:
         raise HTTPException(429, "Prea multe încercări greșite. Așteaptă un minut.")
 
 
-def record_fail(key: str) -> None:
-    count, start = failed_logins.get(key, (0, time.time()))
-    if time.time() - start > 60:
-        count, start = 0, time.time()
-    failed_logins[key] = (count + 1, start)
+def check_throttle(user_key: str, client_ip: str = "") -> None:
+    now = time.time()
+    with closing(db()) as conn, conn:
+        if user_key:
+            _check_single_throttle(conn, f"u:{user_key}", 5, now)
+        if client_ip:
+            _check_single_throttle(conn, f"ip:{client_ip}", 15, now)
+
+
+def _record_single_fail(conn: sqlite3.Connection, key: str, now: float) -> None:
+    row = conn.execute(
+        "SELECT fail_count, first_fail_ts FROM login_attempts WHERE key_lower = ?",
+        (key,),
+    ).fetchone()
+    if not row or (now - float(row["first_fail_ts"]) > 60):
+        count, start = 1, now
+    else:
+        count = int(row["fail_count"]) + 1
+        start = float(row["first_fail_ts"])
+    conn.execute(
+        """INSERT INTO login_attempts (key_lower, fail_count, first_fail_ts)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key_lower) DO UPDATE SET
+               fail_count = excluded.fail_count,
+               first_fail_ts = excluded.first_fail_ts""",
+        (key, count, start),
+    )
+
+
+def record_fail(user_key: str, client_ip: str = "") -> None:
+    now = time.time()
+    with closing(db()) as conn, conn:
+        if user_key:
+            _record_single_fail(conn, f"u:{user_key}", now)
+        if client_ip:
+            _record_single_fail(conn, f"ip:{client_ip}", now)
+
+
+def clear_fail(user_key: str) -> None:
+    if not user_key:
+        return
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM login_attempts WHERE key_lower = ?", (f"u:{user_key}",))
+
+
+async def allow_ws_action(user_lower: str, bucket: str, max_calls: int, window_sec: float) -> bool:
+    """Rate limiter în memorie pe utilizator și tip de acțiune WebSocket."""
+    now = time.monotonic()
+    async with state_lock:
+        user_buckets = ws_rate_state.setdefault(user_lower, {})
+        timestamps = user_buckets.get(bucket, [])
+        fresh = [ts for ts in timestamps if now - ts <= window_sec]
+        if len(fresh) >= max_calls:
+            user_buckets[bucket] = fresh
+            return False
+        fresh.append(now)
+        user_buckets[bucket] = fresh
+        return True
 
 
 def _strip_data_uri(b64_str: str) -> str:
@@ -183,19 +332,48 @@ def _strip_data_uri(b64_str: str) -> str:
     return s
 
 
-def sanitize_media_b64(raw_b64: Any, max_len: int) -> Optional[str]:
+def detect_image_kind(data: bytes) -> Optional[str]:
+    """Verifică semnătura binară (magic bytes) pentru PNG, JPEG, GIF și WebP."""
+    if not data or len(data) < 12:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image"
+    return None
+
+
+def sanitize_media_b64(
+    raw_b64: Any,
+    max_len: int,
+    allowed_kinds: Optional[Set[str]] = None,
+) -> Optional[str]:
     if not isinstance(raw_b64, str) or not raw_b64.strip():
         return None
     clean = _strip_data_uri(raw_b64)
     if len(clean) > max_len:
         return None
+    compact = re.sub(r"\s+", "", clean)
+    if not compact or len(compact) % 4 != 0:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9+/=]+", compact):
+        return None
     try:
-        decoded = base64.b64decode(clean, validate=False)
+        decoded = base64.b64decode(compact, validate=True)
     except Exception:
         return None
     if not decoded:
         return None
-    return clean
+    detected_kind = detect_image_kind(decoded)
+    if detected_kind is None:
+        return None
+    if allowed_kinds is not None and detected_kind not in allowed_kinds:
+        return None
+    return compact
 
 
 def sanitize_hex_color(raw_color: Any, fallback: str) -> str:
@@ -221,11 +399,14 @@ def sanitize_attachment(raw_att: Any) -> Optional[Dict[str, str]]:
     clean_b64 = sanitize_media_b64(raw_att.get("data_b64"), MAX_ATTACHMENT_B64)
     if not clean_b64:
         return None
-    kind = raw_att.get("kind")
-    if kind not in ("image", "gif"):
+    decoded_kind = detect_image_kind(base64.b64decode(clean_b64, validate=True))
+    requested_kind = raw_att.get("kind")
+    if decoded_kind == "gif" or requested_kind == "gif":
+        kind = "gif" if decoded_kind == "gif" else "image"
+    else:
         kind = "image"
     att_name = raw_att.get("name")
-    clean_name_str = att_name.strip()[:120] if isinstance(att_name, str) else ""
+    clean_name_str = re.sub(r"[\x00-\x1f]", "", att_name.strip())[:120] if isinstance(att_name, str) else ""
     return {
         "kind": kind,
         "name": clean_name_str,
@@ -233,7 +414,7 @@ def sanitize_attachment(raw_att: Any) -> Optional[Dict[str, str]]:
     }
 
 
-def extract_room_and_text(raw_text: str) -> tuple[str, str]:
+def extract_room_and_text(raw_text: str) -> Tuple[str, str]:
     room_code = "GLOBAL-0001"
     clean_text = raw_text
     match = re.match(r"^\[ROOM:([A-Z0-9\-]{4,20})\]\s*(.*)$", raw_text, re.DOTALL)
@@ -299,9 +480,16 @@ def get_user_profile(username: str) -> Optional[Dict[str, Any]]:
     return _row_to_profile(row)
 
 
-def list_all_profiles() -> List[Dict[str, Any]]:
+def get_profiles_for_usernames(usernames: List[str]) -> List[Dict[str, Any]]:
+    lowers = sorted({u.strip().casefold() for u in usernames if isinstance(u, str) and u.strip()})
+    if not lowers:
+        return []
+    placeholders = ",".join("?" for _ in lowers)
     with closing(db()) as conn:
-        rows = conn.execute("SELECT * FROM users ORDER BY name ASC").fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM users WHERE name_lower IN ({placeholders}) ORDER BY name ASC",
+            lowers,
+        ).fetchall()
     return [_row_to_profile(r) for r in rows]
 
 
@@ -367,11 +555,123 @@ def _prune_room_history(conn: sqlite3.Connection, room_code: str) -> None:
         )
 
 
+# ---------- Funcții Prietenii (SQLite) ----------
+
+def get_user_social_state(username: str) -> Dict[str, List[str]]:
+    u_low = username.casefold()
+    friends: List[str] = []
+    incoming: List[str] = []
+    outgoing: List[str] = []
+    with closing(db()) as conn:
+        rows = conn.execute(
+            """SELECT from_user, from_lower, to_user, to_lower, status
+               FROM friendships
+               WHERE from_lower = ? OR to_lower = ?""",
+            (u_low, u_low),
+        ).fetchall()
+    for r in rows:
+        st = r["status"]
+        if st == "accepted":
+            other = r["to_user"] if r["from_lower"] == u_low else r["from_user"]
+            if other.casefold() != u_low:
+                friends.append(other)
+        elif st == "pending":
+            if r["to_lower"] == u_low:
+                incoming.append(r["from_user"])
+            elif r["from_lower"] == u_low:
+                outgoing.append(r["to_user"])
+    return {
+        "friends": sorted(set(friends), key=str.casefold),
+        "incoming_requests": sorted(set(incoming), key=str.casefold),
+        "outgoing_requests": sorted(set(outgoing), key=str.casefold),
+    }
+
+
+def db_send_friend_request(from_user: str, to_user_raw: str) -> Tuple[str, Optional[str]]:
+    """Returnează (status_code, exact_target_username)."""
+    f_low = from_user.casefold()
+    t_low = to_user_raw.strip().casefold()
+    if not t_low or f_low == t_low:
+        return "invalid", None
+    now = time.time()
+    with closing(db()) as conn, conn:
+        target_row = conn.execute(
+            "SELECT name FROM users WHERE name_lower = ?",
+            (t_low,),
+        ).fetchone()
+        if not target_row:
+            return "not_found", None
+        exact_target = str(target_row["name"])
+
+        existing = conn.execute(
+            """SELECT id, from_lower, to_lower, status FROM friendships
+               WHERE (from_lower = ? AND to_lower = ?) OR (from_lower = ? AND to_lower = ?)""",
+            (f_low, t_low, t_low, f_low),
+        ).fetchone()
+
+        if existing:
+            if existing["status"] == "accepted":
+                return "already_friends", exact_target
+            if existing["from_lower"] == t_low and existing["to_lower"] == f_low:
+                # Celălalt utilizator trimisese deja cerere -> acceptăm automat
+                conn.execute(
+                    "UPDATE friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
+                    (now, existing["id"]),
+                )
+                return "auto_accepted", exact_target
+            return "already_pending", exact_target
+
+        conn.execute(
+            """INSERT INTO friendships (from_user, from_lower, to_user, to_lower, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
+            (from_user, f_low, exact_target, t_low, now, now),
+        )
+        return "sent", exact_target
+
+
+def db_respond_friend_request(current_user: str, sender_raw: str, accept: bool) -> Optional[str]:
+    c_low = current_user.casefold()
+    s_low = sender_raw.strip().casefold()
+    now = time.time()
+    with closing(db()) as conn, conn:
+        row = conn.execute(
+            """SELECT id, from_user FROM friendships
+               WHERE from_lower = ? AND to_lower = ? AND status = 'pending'""",
+            (s_low, c_low),
+        ).fetchone()
+        if not row:
+            return None
+        exact_sender = str(row["from_user"])
+        if accept:
+            conn.execute(
+                "UPDATE friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+        else:
+            conn.execute("DELETE FROM friendships WHERE id = ?", (row["id"],))
+        return exact_sender
+
+
+def db_remove_friendship(current_user: str, other_raw: str) -> None:
+    c_low = current_user.casefold()
+    o_low = other_raw.strip().casefold()
+    with closing(db()) as conn, conn:
+        conn.execute(
+            """DELETE FROM friendships
+               WHERE (from_lower = ? AND to_lower = ?) OR (from_lower = ? AND to_lower = ?)""",
+            (c_low, o_low, o_low, c_low),
+        )
+
+
 # ---------- Modele Pydantic ----------
 
 class Credentials(BaseModel):
     name: str
     password: str
+
+
+class TokenPayload(BaseModel):
+    token: str
 
 
 class ProfileUpdatePayload(BaseModel):
@@ -414,18 +714,43 @@ async def _send_safe(ws: WebSocket, payload: Dict[str, Any]) -> bool:
         return False
 
 
-async def broadcast_all(payload: Dict[str, Any], exclude: Optional[WebSocket] = None) -> None:
+async def broadcast_all(payload: Dict[str, Any], exclude: Optional[WebSocket] = None) -> int:
     async with state_lock:
         targets = [ws for ws in list(clients.keys()) if ws is not exclude]
     stale: List[WebSocket] = []
+    delivered = 0
     for ws in targets:
-        ok = await _send_safe(ws, payload)
-        if not ok:
+        if await _send_safe(ws, payload):
+            delivered += 1
+        else:
             stale.append(ws)
     if stale:
         async with state_lock:
             for ws in stale:
                 clients.pop(ws, None)
+    return delivered
+
+
+async def broadcast_to_room(room_code: str, payload: Dict[str, Any], exclude: Optional[WebSocket] = None) -> int:
+    """Trimite evenimentul DOAR către clienții abonați la camera respectivă."""
+    code = (room_code or "GLOBAL-0001").strip().upper()
+    async with state_lock:
+        targets = [
+            ws for ws, meta in clients.items()
+            if ws is not exclude and code in meta.get("rooms", set())
+        ]
+    stale: List[WebSocket] = []
+    delivered = 0
+    for ws in targets:
+        if await _send_safe(ws, payload):
+            delivered += 1
+        else:
+            stale.append(ws)
+    if stale:
+        async with state_lock:
+            for ws in stale:
+                clients.pop(ws, None)
+    return delivered
 
 
 async def send_to_user(target_username: str, payload: Dict[str, Any]) -> int:
@@ -453,12 +778,17 @@ async def send_to_user(target_username: str, payload: Dict[str, Any]) -> int:
 
 async def _online_usernames_snapshot() -> List[str]:
     async with state_lock:
-        unique = {}
+        unique: Dict[str, str] = {}
         for meta in clients.values():
             uname = str(meta.get("name") or "")
             if uname:
                 unique[uname.casefold()] = uname
         return sorted(unique.values(), key=lambda s: s.casefold())
+
+
+async def _active_sockets_count() -> int:
+    async with state_lock:
+        return len(clients)
 
 
 async def _broadcast_presence() -> None:
@@ -475,47 +805,62 @@ async def _broadcast_presence() -> None:
 @app.get("/")
 async def home():
     online_users = await _online_usernames_snapshot()
+    sockets_count = await _active_sockets_count()
     return {
         "status": "ok",
-        "version": "2.1.0",
+        "version": "2.3.0",
         "online": len(online_users),
-        "active_sockets": len(clients),
-        "online_users": online_users,
+        "active_sockets": sockets_count,
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "timestamp": time.time()}
+    def _ping_db():
+        with closing(db()) as conn:
+            conn.execute("SELECT 1").fetchone()
+
+    try:
+        await asyncio.to_thread(_ping_db)
+        return {"status": "healthy", "timestamp": time.time()}
+    except Exception as exc:
+        raise HTTPException(503, f"Baza de date indisponibilă: {exc}")
 
 
 @app.get("/check")
-def check_name(name: str):
+async def check_name(name: str):
     """Verifică dacă un nume de utilizator este valid și deja înregistrat."""
     clean = (name or "").strip()
     if not NAME_RE.match(clean):
         return {"valid": False, "taken": False}
-    with closing(db()) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM users WHERE name_lower = ?",
-            (clean.casefold(),),
-        ).fetchone()
+
+    def _query():
+        with closing(db()) as conn:
+            return conn.execute(
+                "SELECT 1 FROM users WHERE name_lower = ?",
+                (clean.casefold(),),
+            ).fetchone()
+
+    row = await asyncio.to_thread(_query)
     return {"valid": True, "taken": row is not None}
 
 
 @app.post("/register")
-async def register(creds: Credentials):
+async def register(creds: Credentials, request: Request):
+    client_ip = request.client.host if request.client else ""
+    await asyncio.to_thread(check_throttle, "", client_ip)
     name = clean_name(creds.name)
     if not MIN_PASSWORD <= len(creds.password) <= MAX_PASSWORD:
         raise HTTPException(
             400,
             f"Parola trebuie să aibă între {MIN_PASSWORD} și {MAX_PASSWORD} caractere.",
         )
-    salt = os.urandom(16)
-    pw_hash = hash_password(creds.password, salt)
-    now = time.time()
-    default_color = "#5e6ad2"
-    try:
+
+    def _create_user():
+        salt = os.urandom(16)
+        pw_hash = hash_password(creds.password, salt)
+        now = time.time()
+        default_color = "#5e6ad2"
         with closing(db()) as conn, conn:
             conn.execute(
                 """INSERT INTO users (
@@ -537,37 +882,74 @@ async def register(creds: Credentials):
                     now,
                 ),
             )
+        token = new_token(name)
+        profile = get_user_profile(name)
+        return token, profile
+
+    try:
+        token, profile = await asyncio.to_thread(_create_user)
     except sqlite3.IntegrityError:
+        await asyncio.to_thread(record_fail, "", client_ip)
         raise HTTPException(409, "Numele este deja folosit.")
 
-    token = new_token(name)
-    profile = get_user_profile(name)
     return {"name": name, "token": token, "profile": profile}
 
 
 @app.post("/login")
-def login(creds: Credentials):
+async def login(creds: Credentials, request: Request):
     key = (creds.name or "").strip().casefold()
-    check_throttle(key)
-    with closing(db()) as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE name_lower = ?",
-            (key,),
-        ).fetchone()
-    salt = row["salt"] if row else b"\x00" * 16
-    candidate = hash_password((creds.password or "")[:MAX_PASSWORD], salt)
-    if row is None or not hmac.compare_digest(candidate, row["pw_hash"]):
-        record_fail(key)
+    client_ip = request.client.host if request.client else ""
+    await asyncio.to_thread(check_throttle, key, client_ip)
+
+    def _verify():
+        with closing(db()) as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE name_lower = ?",
+                (key,),
+            ).fetchone()
+        salt = row["salt"] if row else b"\x00" * 16
+        candidate = hash_password((creds.password or "")[:MAX_PASSWORD], salt)
+        if row is None or not hmac.compare_digest(candidate, row["pw_hash"]):
+            record_fail(key, client_ip)
+            return None
+        clear_fail(key)
+        token = new_token(row["name"])
+        return {"name": row["name"], "token": token, "profile": _row_to_profile(row)}
+
+    result = await asyncio.to_thread(_verify)
+    if result is None:
         raise HTTPException(401, "Nume sau parolă greșită.")
-    failed_logins.pop(key, None)
-    token = new_token(row["name"])
-    return {"name": row["name"], "token": token, "profile": _row_to_profile(row)}
+    return result
+
+
+@app.post("/logout")
+async def logout(payload: TokenPayload):
+    """Invalidează sesiunea/token-ul curent."""
+    await asyncio.to_thread(revoke_token, payload.token)
+    return {"status": "ok"}
 
 
 @app.get("/profiles")
-def read_all_profiles():
-    """Returnează profilurile tuturor utilizatorilor înregistrați pentru sincronizare la pornire."""
-    profiles = list_all_profiles()
+async def read_profiles(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    """Returnează profilurile prietenilor și ale utilizatorilor relevanți (autentificat)."""
+    current_user = await asyncio.to_thread(require_auth_user, authorization, token)
+    online_users = await _online_usernames_snapshot()
+
+    def _fetch():
+        social = get_user_social_state(current_user)
+        targets = (
+            [current_user]
+            + social["friends"]
+            + social["incoming_requests"]
+            + social["outgoing_requests"]
+            + online_users
+        )
+        return get_profiles_for_usernames(targets)
+
+    profiles = await asyncio.to_thread(_fetch)
     return {
         "profiles": profiles,
         "by_username": {p["username"].casefold(): p for p in profiles},
@@ -575,9 +957,14 @@ def read_all_profiles():
 
 
 @app.get("/profile/{username}")
-def read_profile(username: str):
-    """Returnează profilul complet al unui utilizator (avatar, banner, gradient, bio, status)."""
-    profile = get_user_profile(username)
+async def read_profile(
+    username: str,
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    """Returnează profilul complet al unui utilizator (necesită autentificare)."""
+    await asyncio.to_thread(require_auth_user, authorization, token)
+    profile = await asyncio.to_thread(get_user_profile, username)
     if not profile:
         raise HTTPException(404, "Utilizatorul nu a fost găsit.")
     return {"profile": profile}
@@ -586,178 +973,189 @@ def read_profile(username: str):
 @app.post("/profile/update")
 async def update_profile(payload: ProfileUpdatePayload):
     """Actualizează profilul (nume afișat, status, bio, avatar, banner culoare/imagine/GIF, gradient)."""
-    username = resolve_token(payload.token)
+    username = await asyncio.to_thread(resolve_token, payload.token)
     if not username:
         raise HTTPException(401, "Token invalid sau expirat. Reconectează-te.")
 
-    current = get_user_profile(username)
-    if not current:
-        raise HTTPException(404, "Contul nu există.")
+    def _apply_update():
+        current = get_user_profile(username)
+        if not current:
+            raise HTTPException(404, "Contul nu există.")
 
-    disp = current["display_name"]
-    if payload.display_name is not None:
-        cleaned_disp = payload.display_name.strip()[:MAX_DISPLAY_NAME]
-        disp = cleaned_disp if cleaned_disp else username
+        disp = current["display_name"]
+        if payload.display_name is not None:
+            cleaned_disp = payload.display_name.strip()[:MAX_DISPLAY_NAME]
+            disp = cleaned_disp if cleaned_disp else username
 
-    status_note = current["status_note"]
-    if payload.status_note is not None:
-        status_note = payload.status_note.strip()[:MAX_STATUS_NOTE]
+        status_note = current["status_note"]
+        if payload.status_note is not None:
+            status_note = payload.status_note.strip()[:MAX_STATUS_NOTE]
 
-    bio = current["bio"]
-    if payload.bio is not None:
-        bio = payload.bio.strip()[:MAX_BIO]
+        bio = current["bio"]
+        if payload.bio is not None:
+            bio = payload.bio.strip()[:MAX_BIO]
 
-    avatar_color = current["avatar_color"]
-    if payload.avatar_color is not None:
-        avatar_color = sanitize_hex_color(payload.avatar_color, avatar_color)
+        avatar_color = current["avatar_color"]
+        if payload.avatar_color is not None:
+            avatar_color = sanitize_hex_color(payload.avatar_color, avatar_color)
 
-    avatar_b64 = current["avatar_b64"]
-    if payload.clear_avatar:
-        avatar_b64 = None
-    elif payload.avatar_b64 is not None:
-        san_av = sanitize_media_b64(payload.avatar_b64, MAX_AVATAR_B64)
-        if payload.avatar_b64.strip() and not san_av:
-            raise HTTPException(400, "Imaginea de avatar este invalidă sau prea mare.")
-        avatar_b64 = san_av
+        avatar_b64 = current["avatar_b64"]
+        if payload.clear_avatar:
+            avatar_b64 = None
+        elif payload.avatar_b64 is not None:
+            san_av = sanitize_media_b64(payload.avatar_b64, MAX_AVATAR_B64)
+            if payload.avatar_b64.strip() and not san_av:
+                raise HTTPException(400, "Imaginea de avatar este invalidă sau prea mare.")
+            avatar_b64 = san_av
 
-    banner_color = current["banner_color"]
-    if payload.banner_color is not None:
-        banner_color = sanitize_hex_color(payload.banner_color, DEFAULT_BANNER_COLOR)
+        banner_color = current["banner_color"]
+        if payload.banner_color is not None:
+            banner_color = sanitize_hex_color(payload.banner_color, DEFAULT_BANNER_COLOR)
 
-    banner_b64 = current["banner_b64"]
-    banner_kind = current["banner_kind"]
-    if payload.clear_banner:
-        banner_b64 = None
-        banner_kind = "color"
-    else:
-        if payload.banner_b64 is not None:
-            san_ban = sanitize_media_b64(payload.banner_b64, MAX_BANNER_B64)
-            if payload.banner_b64.strip() and not san_ban:
-                raise HTTPException(400, "Banner-ul (imagine/GIF) este invalid sau prea mare.")
-            banner_b64 = san_ban
-            if san_ban and payload.banner_kind in ("image", "gif"):
-                banner_kind = payload.banner_kind
-            elif san_ban:
-                banner_kind = "image"
-            else:
-                banner_kind = "color"
-        if payload.banner_kind in ("color", "image", "gif"):
-            if payload.banner_kind == "color":
-                banner_kind = "color"
-            elif banner_b64:
-                banner_kind = payload.banner_kind
+        banner_b64 = current["banner_b64"]
+        banner_kind = current["banner_kind"]
+        if payload.clear_banner:
+            banner_b64 = None
+            banner_kind = "color"
+        else:
+            if payload.banner_b64 is not None:
+                san_ban = sanitize_media_b64(payload.banner_b64, MAX_BANNER_B64)
+                if payload.banner_b64.strip() and not san_ban:
+                    raise HTTPException(400, "Banner-ul (imagine/GIF) este invalid sau prea mare.")
+                banner_b64 = san_ban
+                if san_ban and payload.banner_kind in ("image", "gif"):
+                    banner_kind = payload.banner_kind
+                elif san_ban:
+                    banner_kind = "image"
+                else:
+                    banner_kind = "color"
+            if payload.banner_kind in ("color", "image", "gif"):
+                if payload.banner_kind == "color":
+                    banner_kind = "color"
+                elif banner_b64:
+                    banner_kind = payload.banner_kind
 
-    grad_mode = current["gradient"]["mode"]
-    if payload.gradient_mode is not None:
-        if payload.gradient_mode not in ALLOWED_GRADIENT_MODES:
-            raise HTTPException(400, "Mod de gradient invalid.")
-        grad_mode = payload.gradient_mode
+        grad_mode = current["gradient"]["mode"]
+        if payload.gradient_mode is not None:
+            if payload.gradient_mode not in ALLOWED_GRADIENT_MODES:
+                raise HTTPException(400, "Mod de gradient invalid.")
+            grad_mode = payload.gradient_mode
 
-    grad_effect = current["gradient"]["effect"]
-    if payload.gradient_effect is not None:
-        if payload.gradient_effect not in ALLOWED_GRADIENT_EFFECTS:
-            raise HTTPException(400, "Efect de gradient invalid.")
-        grad_effect = payload.gradient_effect
+        grad_effect = current["gradient"]["effect"]
+        if payload.gradient_effect is not None:
+            if payload.gradient_effect not in ALLOWED_GRADIENT_EFFECTS:
+                raise HTTPException(400, "Efect de gradient invalid.")
+            grad_effect = payload.gradient_effect
 
-    grad_colors = current["gradient"]["colors"]
-    if payload.gradient_colors is not None:
-        grad_colors = sanitize_gradient_colors(payload.gradient_colors)
+        grad_colors = current["gradient"]["colors"]
+        if payload.gradient_colors is not None:
+            grad_colors = sanitize_gradient_colors(payload.gradient_colors)
 
-    now = time.time()
-    with closing(db()) as conn, conn:
-        conn.execute(
-            """UPDATE users SET
-                display_name = ?,
-                status_note = ?,
-                bio = ?,
-                avatar_color = ?,
-                avatar_b64 = ?,
-                banner_color = ?,
-                banner_kind = ?,
-                banner_b64 = ?,
-                gradient_mode = ?,
-                gradient_effect = ?,
-                gradient_colors_json = ?,
-                updated_at = ?
-            WHERE name_lower = ?""",
-            (
-                disp,
-                status_note,
-                bio,
-                avatar_color,
-                avatar_b64,
-                banner_color,
-                banner_kind,
-                banner_b64,
-                grad_mode,
-                grad_effect,
-                json.dumps(grad_colors),
-                now,
-                username.casefold(),
-            ),
-        )
+        now = time.time()
+        with closing(db()) as conn, conn:
+            conn.execute(
+                """UPDATE users SET
+                    display_name = ?,
+                    status_note = ?,
+                    bio = ?,
+                    avatar_color = ?,
+                    avatar_b64 = ?,
+                    banner_color = ?,
+                    banner_kind = ?,
+                    banner_b64 = ?,
+                    gradient_mode = ?,
+                    gradient_effect = ?,
+                    gradient_colors_json = ?,
+                    updated_at = ?
+                WHERE name_lower = ?""",
+                (
+                    disp,
+                    status_note,
+                    bio,
+                    avatar_color,
+                    avatar_b64,
+                    banner_color,
+                    banner_kind,
+                    banner_b64,
+                    grad_mode,
+                    grad_effect,
+                    json.dumps(grad_colors),
+                    now,
+                    username.casefold(),
+                ),
+            )
+        return get_user_profile(username)
 
-    updated_profile = get_user_profile(username)
+    updated_profile = await asyncio.to_thread(_apply_update)
     await broadcast_all(_build_profile_event(username, updated_profile))
     return {"status": "ok", "profile": updated_profile}
 
 
 @app.get("/messages/{room_code}")
-def get_room_messages(
+async def get_room_messages(
     room_code: str,
     limit: int = Query(default=100, ge=1, le=MAX_HISTORY_PER_ROOM),
     include_deleted: bool = Query(default=True),
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
 ):
-    """Returnează istoricul mesajelor dintr-o cameră, inclusiv statusul mesajelor șterse."""
+    """Returnează istoricul mesajelor dintr-o cameră (necesită autentificare)."""
+    await asyncio.to_thread(require_auth_user, authorization, token)
     code = (room_code or "").strip().upper()
     if not ROOM_CODE_RE.match(code):
         raise HTTPException(400, "Cod de cameră invalid.")
-    with closing(db()) as conn:
-        if include_deleted:
-            rows = conn.execute(
-                """SELECT * FROM messages
-                   WHERE room_code = ?
-                   ORDER BY created_at DESC, rowid DESC
-                   LIMIT ?""",
-                (code, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT * FROM messages
-                   WHERE room_code = ? AND deleted = 0
-                   ORDER BY created_at DESC, rowid DESC
-                   LIMIT ?""",
-                (code, limit),
-            ).fetchall()
-    items = [_message_row_to_dict(r) for r in reversed(rows)]
+
+    def _fetch():
+        with closing(db()) as conn:
+            if include_deleted:
+                rows = conn.execute(
+                    """SELECT * FROM messages
+                       WHERE room_code = ?
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT ?""",
+                    (code, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM messages
+                       WHERE room_code = ? AND deleted = 0
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT ?""",
+                    (code, limit),
+                ).fetchall()
+        return [_message_row_to_dict(r) for r in reversed(rows)]
+
+    items = await asyncio.to_thread(_fetch)
     return {"room_code": code, "messages": items}
 
 
 @app.post("/messages/delete")
 async def delete_message_http(payload: DeleteMessagePayload):
-    """Șterge un mesaj după ID și anunță toți clienții conectați în timp real."""
-    username = resolve_token(payload.token)
+    """Șterge un mesaj după ID și anunță doar clienții din camera respectivă."""
+    username = await asyncio.to_thread(resolve_token, payload.token)
     if not username:
         raise HTTPException(401, "Token invalid sau expirat.")
     msg_id = (payload.message_id or "").strip()
     if not msg_id:
         raise HTTPException(400, "Lipsește message_id.")
 
-    with closing(db()) as conn, conn:
-        row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Mesajul nu a fost găsit.")
-        if row["sender_lower"] != username.casefold():
-            raise HTTPException(403, "Poți șterge doar propriile mesaje.")
-        now = time.time()
-        conn.execute(
-            """UPDATE messages
-               SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
-               WHERE id = ?""",
-            (username, now, msg_id),
-        )
-        room_code = row["room_code"]
+    def _delete_db():
+        with closing(db()) as conn, conn:
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Mesajul nu a fost găsit.")
+            if row["sender_lower"] != username.casefold():
+                raise HTTPException(403, "Poți șterge doar propriile mesaje.")
+            now = time.time()
+            conn.execute(
+                """UPDATE messages
+                   SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
+                   WHERE id = ?""",
+                (username, now, msg_id),
+            )
+            return row["room_code"], now
 
+    room_code, now = await asyncio.to_thread(_delete_db)
     event = {
         "type": "message_deleted",
         "message_id": msg_id,
@@ -765,14 +1163,14 @@ async def delete_message_http(payload: DeleteMessagePayload):
         "deleted_by": username,
         "deleted_at": now,
     }
-    await broadcast_all(event)
+    await broadcast_to_room(room_code, event)
     return {"status": "ok", **event}
 
 
 @app.post("/ping")
 async def send_ping_http(payload: PingPayload):
     """Trimite un ping într-o cameră sau către un anumit utilizator."""
-    username = resolve_token(payload.token)
+    username = await asyncio.to_thread(resolve_token, payload.token)
     if not username:
         raise HTTPException(401, "Token invalid sau expirat.")
     room_code = (payload.room_code or "GLOBAL-0001").strip().upper()
@@ -782,7 +1180,7 @@ async def send_ping_http(payload: PingPayload):
     target = (payload.target_username or "").strip() or None
     now = time.time()
     time_str = time.strftime("%H:%M", time.localtime(now))
-    prof = get_user_profile(username)
+    prof = await asyncio.to_thread(get_user_profile, username)
     disp = prof["display_name"] if prof else username
 
     ping_event = {
@@ -799,8 +1197,7 @@ async def send_ping_http(payload: PingPayload):
     if target:
         delivered = await send_to_user(target, ping_event)
     else:
-        await broadcast_all(ping_event)
-        delivered = len(clients)
+        delivered = await broadcast_to_room(room_code, ping_event)
     return {"status": "ok", "delivered_sockets": delivered, "ping": ping_event}
 
 
@@ -814,7 +1211,6 @@ def _resolve_message_for_delete(
     text_hint: str = "",
     time_hint: str = "",
 ):
-    """Caută mesajul în SQLite după ID; dacă e un mesaj vechi fără ID sincronizat, încearcă fallback după conținut/expeditor."""
     row = conn.execute("SELECT * FROM messages WHERE id = ?", (clean_id,)).fetchone()
     if row:
         return row, False
@@ -859,32 +1255,33 @@ async def _handle_delete_message(
     clean_id = (msg_id or "").strip()
     room_code = (fallback_room or "GLOBAL-0001").strip().upper()
     now = time.time()
-    found = False
-    authorized = False
-    matched_by_fallback = False
     resolved_id = clean_id or uuid.uuid4().hex[:14]
 
-    with closing(db()) as conn, conn:
-        row, matched_by_fallback = _resolve_message_for_delete(
-            conn=conn,
-            clean_id=clean_id,
-            sender_name=sender_name,
-            fallback_room=room_code,
-            text_hint=text_hint,
-            time_hint=time_hint,
-        )
-        if row:
-            found = True
-            resolved_id = row["id"]
-            room_code = row["room_code"]
-            if row["sender_lower"] == sender_name.casefold():
-                authorized = True
-                conn.execute(
-                    """UPDATE messages
-                       SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
-                       WHERE id = ?""",
-                    (sender_name, now, resolved_id),
-                )
+    def _db_del():
+        with closing(db()) as conn, conn:
+            row, matched_fb = _resolve_message_for_delete(
+                conn=conn,
+                clean_id=clean_id,
+                sender_name=sender_name,
+                fallback_room=room_code,
+                text_hint=text_hint,
+                time_hint=time_hint,
+            )
+            if not row:
+                return False, False, matched_fb, resolved_id, room_code
+            r_id = row["id"]
+            r_code = row["room_code"]
+            if row["sender_lower"] != sender_name.casefold():
+                return True, False, matched_fb, r_id, r_code
+            conn.execute(
+                """UPDATE messages
+                   SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
+                   WHERE id = ?""",
+                (sender_name, now, r_id),
+            )
+            return True, True, matched_fb, r_id, r_code
+
+    found, authorized, matched_by_fallback, resolved_id, room_code = await asyncio.to_thread(_db_del)
 
     if not found:
         if not clean_id and not (text_hint or "").strip():
@@ -902,7 +1299,7 @@ async def _handle_delete_message(
             event_payload["text"] = text_hint.strip()
         if (time_hint or "").strip():
             event_payload["time"] = time_hint.strip()
-        await broadcast_all(event_payload)
+        await broadcast_to_room(room_code, event_payload)
         return
 
     if not authorized:
@@ -927,7 +1324,7 @@ async def _handle_delete_message(
     if (time_hint or "").strip():
         event_payload["time"] = time_hint.strip()
 
-    await broadcast_all(event_payload)
+    await broadcast_to_room(room_code, event_payload)
 
 
 async def _handle_ping_event(
@@ -935,6 +1332,14 @@ async def _handle_ping_event(
     sender_name: str,
     data: Dict[str, Any],
 ) -> None:
+    if not await allow_ws_action(sender_name.casefold(), "ping", max_calls=8, window_sec=10.0):
+        await _send_safe(websocket, {
+            "type": "error",
+            "code": "RATE_LIMITED",
+            "message": "Trimiți ping-uri prea des. Încearcă din nou în câteva secunde.",
+        })
+        return
+
     raw_room = str(data.get("room_code") or "GLOBAL-0001").strip().upper()
     room_code = raw_room if ROOM_CODE_RE.match(raw_room) else "GLOBAL-0001"
     target = str(data.get("target_username") or "").strip() or None
@@ -942,7 +1347,7 @@ async def _handle_ping_event(
     now = time.time()
     time_str = str(data.get("time") or time.strftime("%H:%M", time.localtime(now)))[:8]
 
-    prof = get_user_profile(sender_name)
+    prof = await asyncio.to_thread(get_user_profile, sender_name)
     disp = str(data.get("display_name") or "").strip()[:MAX_DISPLAY_NAME] or (
         prof["display_name"] if prof else sender_name
     )
@@ -963,7 +1368,7 @@ async def _handle_ping_event(
         await send_to_user(target, ping_payload)
         await _send_safe(websocket, ping_payload)
     else:
-        await broadcast_all(ping_payload)
+        await broadcast_to_room(room_code, ping_payload)
 
 
 async def _handle_profile_sync_ws(
@@ -971,137 +1376,180 @@ async def _handle_profile_sync_ws(
     sender_name: str,
     data: Dict[str, Any],
 ) -> None:
-    """Permite actualizarea profilului direct prin WebSocket și anunță toți clienții."""
-    current = get_user_profile(sender_name)
-    if not current:
+    """Permite actualizarea profilului direct prin WebSocket și anunță clienții."""
+    if not await allow_ws_action(sender_name.casefold(), "profile", max_calls=6, window_sec=15.0):
+        await _send_safe(websocket, {
+            "type": "error",
+            "code": "RATE_LIMITED",
+            "message": "Prea multe actualizări de profil într-un interval scurt.",
+        })
         return
 
-    disp = current["display_name"]
-    if isinstance(data.get("display_name"), str) and data["display_name"].strip():
-        disp = data["display_name"].strip()[:MAX_DISPLAY_NAME]
+    def _update_db():
+        current = get_user_profile(sender_name)
+        if not current:
+            return None
 
-    status_note = (
-        data["status_note"].strip()[:MAX_STATUS_NOTE]
-        if isinstance(data.get("status_note"), str)
-        else current["status_note"]
-    )
-    bio = (
-        data["bio"].strip()[:MAX_BIO]
-        if isinstance(data.get("bio"), str)
-        else current["bio"]
-    )
-    avatar_color = sanitize_hex_color(data.get("avatar_color"), current["avatar_color"])
+        disp = current["display_name"]
+        if isinstance(data.get("display_name"), str) and data["display_name"].strip():
+            disp = data["display_name"].strip()[:MAX_DISPLAY_NAME]
 
-    if data.get("clear_avatar"):
-        avatar_b64 = None
-    elif "avatar_b64" in data and data.get("avatar_b64") is not None:
-        san_av = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
-        avatar_b64 = san_av if san_av else current["avatar_b64"]
-    else:
-        avatar_b64 = current["avatar_b64"]
+        status_note = (
+            data["status_note"].strip()[:MAX_STATUS_NOTE]
+            if isinstance(data.get("status_note"), str)
+            else current["status_note"]
+        )
+        bio = (
+            data["bio"].strip()[:MAX_BIO]
+            if isinstance(data.get("bio"), str)
+            else current["bio"]
+        )
+        avatar_color = sanitize_hex_color(data.get("avatar_color"), current["avatar_color"])
 
-    banner_color = sanitize_hex_color(data.get("banner_color"), current["banner_color"])
-    if data.get("clear_banner"):
-        banner_b64 = None
-        banner_kind = "color"
-    elif "banner_b64" in data and data.get("banner_b64") is not None:
-        san_ban = sanitize_media_b64(data.get("banner_b64"), MAX_BANNER_B64)
-        banner_b64 = san_ban if san_ban else current["banner_b64"]
-        requested_kind = data.get("banner_kind")
-        if banner_b64 and requested_kind in ("image", "gif"):
-            banner_kind = requested_kind
-        elif banner_b64:
-            banner_kind = "image"
+        if data.get("clear_avatar"):
+            avatar_b64 = None
+        elif "avatar_b64" in data and data.get("avatar_b64") is not None:
+            san_av = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
+            avatar_b64 = san_av if san_av else current["avatar_b64"]
         else:
+            avatar_b64 = current["avatar_b64"]
+
+        banner_color = sanitize_hex_color(data.get("banner_color"), current["banner_color"])
+        if data.get("clear_banner"):
+            banner_b64 = None
             banner_kind = "color"
-    else:
-        banner_b64 = current["banner_b64"]
-        banner_kind = (
-            data["banner_kind"]
-            if data.get("banner_kind") in ("color", "image", "gif")
-            else current["banner_kind"]
+        elif "banner_b64" in data and data.get("banner_b64") is not None:
+            san_ban = sanitize_media_b64(data.get("banner_b64"), MAX_BANNER_B64)
+            banner_b64 = san_ban if san_ban else current["banner_b64"]
+            requested_kind = data.get("banner_kind")
+            if banner_b64 and requested_kind in ("image", "gif"):
+                banner_kind = requested_kind
+            elif banner_b64:
+                banner_kind = "image"
+            else:
+                banner_kind = "color"
+        else:
+            banner_b64 = current["banner_b64"]
+            banner_kind = (
+                data["banner_kind"]
+                if data.get("banner_kind") in ("color", "image", "gif")
+                else current["banner_kind"]
+            )
+
+        grad_mode = (
+            data["gradient_mode"]
+            if data.get("gradient_mode") in ALLOWED_GRADIENT_MODES
+            else current["gradient"]["mode"]
+        )
+        grad_effect = (
+            data["gradient_effect"]
+            if data.get("gradient_effect") in ALLOWED_GRADIENT_EFFECTS
+            else current["gradient"]["effect"]
+        )
+        grad_colors = (
+            sanitize_gradient_colors(data.get("gradient_colors"))
+            if "gradient_colors" in data
+            else current["gradient"]["colors"]
         )
 
-    grad_mode = (
-        data["gradient_mode"]
-        if data.get("gradient_mode") in ALLOWED_GRADIENT_MODES
-        else current["gradient"]["mode"]
-    )
-    grad_effect = (
-        data["gradient_effect"]
-        if data.get("gradient_effect") in ALLOWED_GRADIENT_EFFECTS
-        else current["gradient"]["effect"]
-    )
-    grad_colors = (
-        sanitize_gradient_colors(data.get("gradient_colors"))
-        if "gradient_colors" in data
-        else current["gradient"]["colors"]
-    )
+        now = time.time()
+        with closing(db()) as conn, conn:
+            conn.execute(
+                """UPDATE users SET
+                    display_name = ?,
+                    status_note = ?,
+                    bio = ?,
+                    avatar_color = ?,
+                    avatar_b64 = ?,
+                    banner_color = ?,
+                    banner_kind = ?,
+                    banner_b64 = ?,
+                    gradient_mode = ?,
+                    gradient_effect = ?,
+                    gradient_colors_json = ?,
+                    updated_at = ?
+                WHERE name_lower = ?""",
+                (
+                    disp,
+                    status_note,
+                    bio,
+                    avatar_color,
+                    avatar_b64,
+                    banner_color,
+                    banner_kind,
+                    banner_b64,
+                    grad_mode,
+                    grad_effect,
+                    json.dumps(grad_colors),
+                    now,
+                    sender_name.casefold(),
+                ),
+            )
+        return get_user_profile(sender_name)
 
-    now = time.time()
-    with closing(db()) as conn, conn:
-        conn.execute(
-            """UPDATE users SET
-                display_name = ?,
-                status_note = ?,
-                bio = ?,
-                avatar_color = ?,
-                avatar_b64 = ?,
-                banner_color = ?,
-                banner_kind = ?,
-                banner_b64 = ?,
-                gradient_mode = ?,
-                gradient_effect = ?,
-                gradient_colors_json = ?,
-                updated_at = ?
-            WHERE name_lower = ?""",
-            (
-                disp,
-                status_note,
-                bio,
-                avatar_color,
-                avatar_b64,
-                banner_color,
-                banner_kind,
-                banner_b64,
-                grad_mode,
-                grad_effect,
-                json.dumps(grad_colors),
-                now,
-                sender_name.casefold(),
-            ),
-        )
-
-    updated = get_user_profile(sender_name)
+    updated = await asyncio.to_thread(_update_db)
+    if not updated:
+        return
     await broadcast_all(_build_profile_event(sender_name, updated))
     await _send_safe(websocket, {"type": "profile_saved", "profile": updated})
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = ""):
-    name = resolve_token(token)
-    if name is None:
+    # Acceptăm atât handshake prin primul mesaj {"type": "auth", "token": ...}, cât și fallback ?token=
+    await websocket.accept()
+    resolved_user: Optional[str] = None
+    initial_rooms: Set[str] = {"GLOBAL-0001"}
+
+    if token and token.strip():
+        resolved_user = await asyncio.to_thread(resolve_token, token.strip())
+    else:
+        try:
+            first_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+            first_data = json.loads(first_raw)
+            if isinstance(first_data, dict) and first_data.get("type") == "auth":
+                auth_tok = str(first_data.get("token") or "").strip()
+                resolved_user = await asyncio.to_thread(resolve_token, auth_tok)
+                raw_rooms = first_data.get("rooms")
+                if isinstance(raw_rooms, list):
+                    for rc in raw_rooms[:50]:
+                        if isinstance(rc, str) and ROOM_CODE_RE.match(rc.strip().upper()):
+                            initial_rooms.add(rc.strip().upper())
+        except Exception:
+            resolved_user = None
+
+    if resolved_user is None:
         await websocket.close(code=1008)
         return
 
-    await websocket.accept()
+    name = resolved_user
     session_id = uuid.uuid4().hex[:12]
+    user_lower = name.casefold()
     async with state_lock:
         clients[websocket] = {
             "name": name,
             "session_id": session_id,
-            "rooms": {"GLOBAL-0001"},
+            "rooms": initial_rooms,
             "connected_at": time.time(),
         }
 
     print(f"{name} s-a conectat ({session_id}). Sockets active: {len(clients)}")
-    prof = get_user_profile(name)
+
+    def _load_welcome_data():
+        prof = get_user_profile(name)
+        social = get_user_social_state(name)
+        relevant_users = [name] + social["friends"] + social["incoming_requests"] + social["outgoing_requests"]
+        profiles = get_profiles_for_usernames(relevant_users)
+        return prof, social, profiles
+
+    prof, social, relevant_profiles = await asyncio.to_thread(_load_welcome_data)
     await _send_safe(websocket, {
         "type": "welcome",
         "username": name,
         "session_id": session_id,
         "profile": prof,
-        "profiles": list_all_profiles(),
+        "profiles": relevant_profiles,
+        "social": social,
     })
     await _broadcast_presence()
 
@@ -1116,6 +1564,35 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 continue
 
             msg_type = str(data.get("type") or "chat").strip()
+
+            # Gestionare abonare la camere (izolare trafic per cameră)
+            if msg_type == "sync_rooms":
+                raw_rooms = data.get("rooms")
+                if isinstance(raw_rooms, list):
+                    valid_rooms = {"GLOBAL-0001"}
+                    for rc in raw_rooms[:50]:
+                        if isinstance(rc, str) and ROOM_CODE_RE.match(rc.strip().upper()):
+                            valid_rooms.add(rc.strip().upper())
+                    async with state_lock:
+                        if websocket in clients:
+                            clients[websocket]["rooms"] = valid_rooms
+                continue
+
+            if msg_type == "join_room":
+                rc = str(data.get("room_code") or "").strip().upper()
+                if ROOM_CODE_RE.match(rc):
+                    async with state_lock:
+                        if websocket in clients:
+                            clients[websocket]["rooms"].add(rc)
+                continue
+
+            if msg_type == "leave_room":
+                rc = str(data.get("room_code") or "").strip().upper()
+                if rc and rc != "GLOBAL-0001":
+                    async with state_lock:
+                        if websocket in clients:
+                            clients[websocket]["rooms"].discard(rc)
+                continue
 
             if msg_type in ("delete_message", "message_delete"):
                 msg_id = str(
@@ -1147,11 +1624,29 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
 
             if msg_type == "get_profile":
                 target_u = str(data.get("username") or "").strip()
-                target_prof = get_user_profile(target_u) if target_u else None
+                target_prof = await asyncio.to_thread(get_user_profile, target_u) if target_u else None
                 await _send_safe(websocket, {
                     "type": "profile_response",
                     "username": target_u,
                     "profile": target_prof,
+                })
+                continue
+
+            if msg_type == "friend_remove":
+                target_u = str(data.get("username") or "").strip()
+                if target_u:
+                    await asyncio.to_thread(db_remove_friendship, name, target_u)
+                    await send_to_user(target_u, {
+                        "type": "friend_removed",
+                        "by": name,
+                    })
+                continue
+
+            if not await allow_ws_action(user_lower, "chat", max_calls=20, window_sec=10.0):
+                await _send_safe(websocket, {
+                    "type": "error",
+                    "code": "RATE_LIMITED",
+                    "message": "Trimiți mesaje prea repede. Așteaptă câteva secunde.",
                 })
                 continue
 
@@ -1165,30 +1660,59 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             if not isinstance(time_str, str) or len(time_str) > 8:
                 time_str = time.strftime("%H:%M")
 
+            # Gestionare cereri de prietenie persistate în SQLite (funcționează și offline)
             friend_req_m = re.match(r"^\[FRIEND_REQ:([^\]]+)\]$", text)
             if friend_req_m:
                 target_user = friend_req_m.group(1).strip()
-                await send_to_user(target_user, {
-                    "type": "chat",
-                    "id": uuid.uuid4().hex[:14],
-                    "name": name,
-                    "display_name": name,
-                    "text": text,
-                    "time": time_str,
-                })
+                status_res, exact_target = await asyncio.to_thread(db_send_friend_request, name, target_user)
+                if exact_target:
+                    if status_res == "auto_accepted":
+                        await send_to_user(exact_target, {
+                            "type": "chat",
+                            "id": uuid.uuid4().hex[:14],
+                            "name": name,
+                            "display_name": name,
+                            "text": f"[FRIEND_ACC:{exact_target}]",
+                            "time": time_str,
+                        })
+                        await _send_safe(websocket, {
+                            "type": "chat",
+                            "id": uuid.uuid4().hex[:14],
+                            "name": exact_target,
+                            "display_name": exact_target,
+                            "text": f"[FRIEND_ACC:{name}]",
+                            "time": time_str,
+                        })
+                    elif status_res in ("sent", "already_pending"):
+                        await send_to_user(exact_target, {
+                            "type": "chat",
+                            "id": uuid.uuid4().hex[:14],
+                            "name": name,
+                            "display_name": name,
+                            "text": f"[FRIEND_REQ:{exact_target}]",
+                            "time": time_str,
+                        })
                 continue
 
             friend_acc_m = re.match(r"^\[FRIEND_ACC:([^\]]+)\]$", text)
             if friend_acc_m:
                 target_user = friend_acc_m.group(1).strip()
-                await send_to_user(target_user, {
-                    "type": "chat",
-                    "id": uuid.uuid4().hex[:14],
-                    "name": name,
-                    "display_name": name,
-                    "text": text,
-                    "time": time_str,
-                })
+                exact_sender = await asyncio.to_thread(db_respond_friend_request, name, target_user, True)
+                if exact_sender:
+                    await send_to_user(exact_sender, {
+                        "type": "chat",
+                        "id": uuid.uuid4().hex[:14],
+                        "name": name,
+                        "display_name": name,
+                        "text": f"[FRIEND_ACC:{exact_sender}]",
+                        "time": time_str,
+                    })
+                continue
+
+            friend_dec_m = re.match(r"^\[FRIEND_DEC:([^\]]+)\]$", text)
+            if friend_dec_m:
+                target_user = friend_dec_m.group(1).strip()
+                await asyncio.to_thread(db_respond_friend_request, name, target_user, False)
                 continue
 
             explicit_room = data.get("room_code")
@@ -1207,44 +1731,89 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 if websocket in clients:
                     clients[websocket]["rooms"].add(room_code)
 
-            latest_prof = get_user_profile(name)
-            display_name = data.get("display_name")
-            if isinstance(display_name, str) and display_name.strip():
-                display_name = display_name.strip()[:MAX_DISPLAY_NAME]
-            elif latest_prof:
-                display_name = latest_prof["display_name"]
-            else:
-                display_name = name
-
-            avatar_b64 = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
-            if avatar_b64 is None and latest_prof:
-                avatar_b64 = latest_prof["avatar_b64"]
-
-            msg_id = str(data.get("id") or data.get("message_id") or "").strip() or uuid.uuid4().hex[:14]
+            requested_id = str(data.get("id") or data.get("message_id") or "").strip()
             now_ts = time.time()
             mentions = extract_mentions(clean_text)
 
-            with closing(db()) as conn, conn:
-                conn.execute(
-                    """INSERT OR REPLACE INTO messages (
-                        id, room_code, sender_name, sender_lower, display_name,
-                        text, time_str, created_at, edited_at, attachment_json,
-                        mentions_json, deleted, deleted_by
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
-                    (
-                        msg_id,
-                        room_code,
-                        name,
-                        name.casefold(),
-                        display_name,
-                        clean_text,
-                        time_str,
-                        now_ts,
-                        json.dumps(attachment, ensure_ascii=False) if attachment else None,
-                        json.dumps(mentions, ensure_ascii=False),
-                    ),
-                )
-                _prune_room_history(conn, room_code)
+            def _save_message_db():
+                latest_prof = get_user_profile(name)
+                disp = data.get("display_name")
+                if isinstance(disp, str) and disp.strip():
+                    disp = disp.strip()[:MAX_DISPLAY_NAME]
+                elif latest_prof:
+                    disp = latest_prof["display_name"]
+                else:
+                    disp = name
+
+                av_b64 = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
+                if av_b64 is None and latest_prof:
+                    av_b64 = latest_prof["avatar_b64"]
+
+                m_id = requested_id if requested_id else uuid.uuid4().hex[:14]
+                with closing(db()) as conn, conn:
+                    existing = conn.execute(
+                        "SELECT sender_lower FROM messages WHERE id = ?",
+                        (m_id,),
+                    ).fetchone()
+                    if existing is None:
+                        conn.execute(
+                            """INSERT INTO messages (
+                                id, room_code, sender_name, sender_lower, display_name,
+                                text, time_str, created_at, edited_at, attachment_json,
+                                mentions_json, deleted, deleted_by
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
+                            (
+                                m_id,
+                                room_code,
+                                name,
+                                user_lower,
+                                disp,
+                                clean_text,
+                                time_str,
+                                now_ts,
+                                json.dumps(attachment, ensure_ascii=False) if attachment else None,
+                                json.dumps(mentions, ensure_ascii=False),
+                            ),
+                        )
+                        _prune_room_history(conn, room_code)
+                        return True, m_id, disp, av_b64, latest_prof
+                    elif str(existing["sender_lower"]) != user_lower:
+                        m_id = uuid.uuid4().hex[:14]
+                        conn.execute(
+                            """INSERT INTO messages (
+                                id, room_code, sender_name, sender_lower, display_name,
+                                text, time_str, created_at, edited_at, attachment_json,
+                                mentions_json, deleted, deleted_by
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
+                            (
+                                m_id,
+                                room_code,
+                                name,
+                                user_lower,
+                                disp,
+                                clean_text,
+                                time_str,
+                                now_ts,
+                                json.dumps(attachment, ensure_ascii=False) if attachment else None,
+                                json.dumps(mentions, ensure_ascii=False),
+                            ),
+                        )
+                        _prune_room_history(conn, room_code)
+                        return True, m_id, disp, av_b64, latest_prof
+                    return False, m_id, disp, av_b64, latest_prof
+
+            inserted_new, msg_id, display_name, avatar_b64, latest_prof = await asyncio.to_thread(_save_message_db)
+
+            if not inserted_new:
+                await _send_safe(websocket, {
+                    "type": "message_ack",
+                    "client_temp_id": data.get("client_temp_id") or requested_id,
+                    "message_id": msg_id,
+                    "room_code": room_code,
+                    "created_at": now_ts,
+                    "duplicate": True,
+                })
+                continue
 
             payload_out: Dict[str, Any] = {
                 "type": "chat",
@@ -1264,18 +1833,25 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             if attachment is not None:
                 payload_out["attachment"] = attachment
 
-            await broadcast_all(payload_out, exclude=websocket)
+            # Trimitem mesajul DOAR membrilor din camera respectivă
+            await broadcast_to_room(room_code, payload_out, exclude=websocket)
             await _send_safe(websocket, {
                 "type": "message_ack",
-                "client_temp_id": data.get("client_temp_id"),
+                "client_temp_id": data.get("client_temp_id") or requested_id,
                 "message_id": msg_id,
                 "room_code": room_code,
                 "created_at": now_ts,
             })
 
             if mentions:
+                async with state_lock:
+                    room_subscribers = {
+                        str(meta.get("name", "")).casefold()
+                        for meta in clients.values()
+                        if room_code in meta.get("rooms", set())
+                    }
                 for mentioned_user in mentions:
-                    if mentioned_user.casefold() != name.casefold():
+                    if mentioned_user.casefold() != user_lower and mentioned_user.casefold() in room_subscribers:
                         await send_to_user(mentioned_user, {
                             "type": "ping",
                             "ping_id": uuid.uuid4().hex[:12],
@@ -1294,5 +1870,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
     finally:
         async with state_lock:
             clients.pop(websocket, None)
+            ws_rate_state.pop(user_lower, None)
         print(f"{name} s-a deconectat ({session_id}). Sockets active: {len(clients)}")
         await _broadcast_presence()
