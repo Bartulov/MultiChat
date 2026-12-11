@@ -1,2304 +1,6272 @@
-import asyncio
 import base64
-import hashlib
-import hmac
+import html as _html
 import json
+import math
 import os
 import re
 import secrets
-import sqlite3
-import threading
-import time
-import uuid
-from contextlib import closing
-from typing import Any, Dict, List, Optional, Set, Tuple
+import string
+import sys
+import time as _time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from PyQt6.QtCore import (
+    QBuffer, QByteArray, QEasingCurve, QIODevice, QPoint, QPropertyAnimation, QRectF, QSize, Qt,
+    QThread, QTimer, pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QAction, QBitmap, QColor, QIcon, QImage, QLinearGradient, QMovie, QPainter, QPainterPath,
+    QPalette, QPen, QPixmap, QRadialGradient, QRegion,
+)
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QColorDialog, QDialog, QFileDialog, QFrame, QGraphicsDropShadowEffect,
+    QGraphicsOpacityEffect,
+    QInputDialog,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+)
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
 
-# ---------- Baza de date ----------
-# PERSISTENTA CONTURILOR:
-#  * Pe Render (plan gratuit) discul local se sterge la fiecare restart/redeploy, deci
-#    un fisier SQLite local (users.db) pierde toate conturile.
-#  * Solutia: seteaza variabila de mediu DATABASE_URL catre un Postgres extern
-#    (Neon, Supabase etc.). Daca DATABASE_URL exista, serverul foloseste Postgres;
-#    altfel foloseste SQLite local (DB_PATH) - bun doar pentru testare locala sau
-#    pentru un disc persistent platit (ex. DB_PATH=/var/data/users.db).
-DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
-USE_PG = bool(DATABASE_URL)
-DB_PATH = os.environ.get("DB_PATH", "users.db")
-PG_POOL_MIN = int(os.environ.get("PG_POOL_MIN", "2"))
-PG_POOL_MAX = int(os.environ.get("PG_POOL_MAX", "10"))
+# Server configuration (Render)
+API_URL = os.environ.get("MULTICHAT_API_URL", "https://multichat-kd3d.onrender.com").rstrip("/")
+WS_URL = os.environ.get("MULTICHAT_WS_URL", "wss://multichat-kd3d.onrender.com/ws").rstrip("/")
+# Limita implicita a bibliotecii websockets este 1 MiB; profilele cu banner/avatar mari o depasesc
+# si conexiunea se inchide (1009) => "Disconnected". Ridicam limita.
+WS_MAX_MESSAGE = 32 * 1024 * 1024
 
-if USE_PG:
-    import psycopg2
-    import psycopg2.pool
-
-    DB_INTEGRITY_ERRORS: Tuple[type, ...] = (sqlite3.IntegrityError, psycopg2.IntegrityError)
-else:
-    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
-    if os.environ.get("RENDER"):
-        print(
-            "ATENTIE: ruleaza pe Render fara DATABASE_URL -> conturile se pierd la restart! "
-            "Seteaza DATABASE_URL (Postgres extern) sau DB_PATH pe un disc persistent."
-        )
-
-
-class _PgRow:
-    """Rand compatibil cu sqlite3.Row: acces prin nume SAU index."""
-
-    __slots__ = ("_idx", "_vals")
-
-    def __init__(self, idx: Dict[str, int], vals: Tuple[Any, ...]):
-        self._idx = idx
-        self._vals = tuple(bytes(v) if isinstance(v, memoryview) else v for v in vals)
-
-    def __getitem__(self, key):
-        if isinstance(key, str):
-            return self._vals[self._idx[key]]
-        return self._vals[key]
-
-    def __iter__(self):
-        return iter(self._vals)
-
-    def __len__(self):
-        return len(self._vals)
-
-    def keys(self):
-        return list(self._idx.keys())
+# Versiunile noi de "websockets" avertizeaza ca connect() ar trebui folosit cu "with"; folosirea noastra e intentionata.
+import warnings
+warnings.filterwarnings("ignore", message=r"connect\(\) must be used as a context manager", category=DeprecationWarning)
 
 
-class _PgCursor:
-    def __init__(self, cur):
-        self._cur = cur
-        self._idx: Optional[Dict[str, int]] = None
-
-    def _wrap(self, row):
-        if self._idx is None:
-            self._idx = {d[0]: i for i, d in enumerate(self._cur.description)}
-        return _PgRow(self._idx, row)
-
-    def fetchone(self):
-        if self._cur.description is None:
-            return None
-        row = self._cur.fetchone()
-        return None if row is None else self._wrap(row)
-
-    def fetchall(self):
-        if self._cur.description is None:
-            return []
-        return [self._wrap(r) for r in self._cur.fetchall()]
-
-    @property
-    def rowcount(self) -> int:
-        return self._cur.rowcount
-
-
-_PG_POOL = None
-_PG_POOL_LOCK = threading.Lock()
-_PG_SLOTS = threading.BoundedSemaphore(PG_POOL_MAX)
-_PG_LAST_USED: Dict[int, float] = {}
-
-
-def _pg_pool():
-    global _PG_POOL
-    with _PG_POOL_LOCK:
-        if _PG_POOL is None:
-            _PG_POOL = psycopg2.pool.ThreadedConnectionPool(
-                PG_POOL_MIN,
-                PG_POOL_MAX,
-                dsn=DATABASE_URL,
-                connect_timeout=15,
-                keepalives=1,
-                keepalives_idle=30,
-                keepalives_interval=10,
-                keepalives_count=3,
-            )
-        return _PG_POOL
-
-
-def _to_pg_sql(sql: str, has_params: bool) -> Optional[str]:
-    """Traduce SQL-ul scris pentru SQLite in dialect Postgres (None = comanda ignorata)."""
-    q = sql.strip()
-    if q.upper().startswith("PRAGMA"):
-        return None
-    ignore = False
-    if re.match(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO\b", q):
-        q = re.sub(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", q)
-        ignore = True
-    q = re.sub(r"(?i)INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", q)
-    q = re.sub(r"\bBLOB\b", "BYTEA", q)
-    q = re.sub(r"\bREAL\b", "DOUBLE PRECISION", q)
-    q = re.sub(r"\browid\b", "seq", q)
-    if has_params:
-        q = q.replace("%", "%%").replace("?", "%s")
-    if ignore:
-        q += " ON CONFLICT DO NOTHING"
-    return q
-
-
-class _PgConn:
-    """Conexiune Postgres din pool, cu aceeasi interfata folosita de restul codului
-    (execute / with conn: commit / closing(conn))."""
-
-    def __init__(self) -> None:
-        _PG_SLOTS.acquire()
+def open_ws_verified(url, open_timeout=20, wait=20):
+    """Deschide WS si asteapta primul mesaj ("welcome"). Serverul accepta conexiunea si abia apoi
+    o inchide (1008) daca tokenul e invalid, deci fara asta un token expirat pare "Connected"."""
+    ws = open_ws(url, open_timeout)
+    try:
+        first = ws.recv(timeout=wait)
+    except Exception:
         try:
-            self._raw = self._checkout()
-        except BaseException:
-            _PG_SLOTS.release()
-            raise
-        self._closed = False
-
-    @staticmethod
-    def _checkout():
-        pool = _pg_pool()
-        for _ in range(4):
-            raw = pool.getconn()
-            ok = not raw.closed
-            if ok and time.monotonic() - _PG_LAST_USED.get(id(raw), 0.0) > 20:
-                try:  # conexiunea a stat inactiva: verificam ca mai e vie
-                    cur = raw.cursor()
-                    cur.execute("SELECT 1")
-                    cur.close()
-                    raw.rollback()
-                except Exception:
-                    ok = False
-            if ok:
-                return raw
-            try:
-                pool.putconn(raw, close=True)
-            except Exception:
-                pass
-        raise RuntimeError("Nu m-am putut conecta la baza de date Postgres.")
-
-    def execute(self, sql: str, params=()):
-        cur = self._raw.cursor()
-        q = _to_pg_sql(sql, bool(params))
-        if q is not None:
-            cur.execute(q, tuple(params) if params else None)
-        return _PgCursor(cur)
-
-    def commit(self) -> None:
-        self._raw.commit()
-
-    def rollback(self) -> None:
-        self._raw.rollback()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if exc_type is None:
-            self._raw.commit()
-        else:
-            try:
-                self._raw.rollback()
-            except Exception:
-                pass
-        return False
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        raw = self._raw
-        try:
-            if not raw.closed:
-                raw.rollback()
+            ws.close()
         except Exception:
             pass
-        _PG_LAST_USED[id(raw)] = time.monotonic()
-        try:
-            _pg_pool().putconn(raw, close=bool(raw.closed))
-        except Exception:
-            pass
-        finally:
-            _PG_SLOTS.release()
+        raise
+    ws._prefetched = [first]
+    return ws
 
 
-NAME_RE = re.compile(r"^[\w.\-]{3,20}$")  # litere (și diacritice), cifre, _ . -
-ROOM_CODE_RE = re.compile(r"^[A-Z0-9\-]{4,20}$")
-HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+def ws_close_code(exc):
+    rcvd = getattr(exc, "rcvd", None)
+    return getattr(rcvd, "code", None)
 
+
+def open_ws(url, open_timeout=30):
+    """Deschide WebSocket cu limita mare de mesaj si keepalive tolerant (fallback pentru versiuni vechi)."""
+    try:
+        return connect(url, open_timeout=open_timeout, max_size=WS_MAX_MESSAGE,
+                       ping_interval=20, ping_timeout=120)
+    except TypeError:
+        return connect(url, open_timeout=open_timeout, max_size=WS_MAX_MESSAGE)
+
+# Local storage in ~/ChatApp
+DATA_DIR = Path.home() / "ChatApp"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+SESSION_FILE = DATA_DIR / "session.json"
+MAX_HISTORY = 500
+
+# Validation rules
+NAME_RE = re.compile(r"^[\w.\-]{3,20}$")
+NAME_RULES = "3–20 characters: letters, numbers, underscore, dot, or hyphen (no spaces)."
 MIN_PASSWORD = 6
-MAX_PASSWORD = 100
-MAX_TEXT = 2000
-MAX_DISPLAY_NAME = 32
-MAX_STATUS_NOTE = 120
-MAX_BIO = 300
-MAX_AVATAR_B64 = 450_000
-MAX_BANNER_B64 = 14_000_000
-MAX_ATTACHMENT_B64 = 14_000_000
-MAX_HISTORY_PER_ROOM = 300
-TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 zile
 
-DEFAULT_BANNER_COLOR = "#1f2430"
-ALLOWED_GRADIENT_MODES = {"none", "static", "animated"}
-ALLOWED_GRADIENT_EFFECTS = {"smooth", "pulse", "wave", "aurora"}
+# Refined Slate & Indigo Professional Palette (Polished UI)
+BG_BASE = "#090b0f"
+BG_SURFACE = "#10131b"
+BG_CARD = "#151923"
+BG_ELEVATED = "#1d222f"
+BG_HOVER = "#252b3b"
+BORDER_SUBTLE = "#202636"
+BORDER_STRONG = "#313a50"
 
-app = FastAPI(title="MultiChat Realtime Server", version="2.4.0")
+ACCENT = "#5e6ad2"
+ACCENT_HOVER = "#727ef5"
+ACCENT_SUBTLE = "rgba(94, 106, 210, 0.16)"
 
-# Conexiuni active: websocket -> {"name": str, "session_id": str, "rooms": set[str], "connected_at": float}
-clients: Dict[WebSocket, Dict[str, Any]] = {}
-# Rate limit WebSocket: user_lower -> {"chat": [timestamps], "ping": [timestamps], "profile": [timestamps]}
-ws_rate_state: Dict[str, Dict[str, List[float]]] = {}
-# Lock pentru sincronizare sigură în asyncio
-state_lock = asyncio.Lock()
+SUCCESS = "#2ea043"
+DANGER = "#e5484d"
+WARNING = "#f5a623"
 
+TEXT_PRIMARY = "#f3f4f6"
+TEXT_SECONDARY = "#9ca3af"
+TEXT_MUTED = "#6b7280"
 
-def db() -> Any:
-    if USE_PG:
-        return _PgConn()
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+AVATAR_COLORS = ["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#a855f7", "#ec4899"]
+QUICK_STATUSES = ["Available", "In a meeting", "Focusing", "Away"]
+
+MAX_MEDIA_BYTES = 1_800_000
+MAX_GIF_BYTES = 10 * 1024 * 1024  # GIF maxim 10 MB
 
 
-def _ensure_column(conn: Any, table: str, column: str, ddl: str) -> None:
-    if USE_PG:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl}")
-        return
-    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+# ---------- Custom Crisp Vector Icons (Zero Emojis) ----------
+
+def make_vector_icon(kind, color="#9ca3af", size=18):
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.7)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+
+    m = 3.0
+    w = size - 2 * m
+
+    if kind == "logo":
+        painter.setBrush(QColor(ACCENT))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(QRectF(1, 1, size - 2, size - 2), 6, 6)
+        p_white = QPen(QColor("#ffffff"))
+        p_white.setWidthF(1.8)
+        p_white.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(p_white)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(5, 5.5, size - 10, size - 12), 3, 3)
+        painter.drawPath(path)
+        painter.drawLine(int(size * 0.35), int(size - 6.5), int(size * 0.28), int(size - 4))
+
+    elif kind == "home":
+        path = QPainterPath()
+        path.moveTo(size / 2, m)
+        path.lineTo(size - m, size * 0.45)
+        path.lineTo(size - m - 2, size * 0.45)
+        path.lineTo(size - m - 2, size - m)
+        path.lineTo(m + 2, size - m)
+        path.lineTo(m + 2, size * 0.45)
+        path.lineTo(m, size * 0.45)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+    elif kind == "users":
+        painter.drawEllipse(QRectF(m + 1.5, m + 0.5, 5.5, 5.5))
+        arc1 = QPainterPath()
+        arc1.moveTo(m, size - m)
+        arc1.quadTo(m + 4.2, size * 0.56, m + 8.5, size - m)
+        painter.drawPath(arc1)
+        painter.drawEllipse(QRectF(size - m - 6, m + 1.5, 4.5, 4.5))
+        arc2 = QPainterPath()
+        arc2.moveTo(size - m - 6.5, size - m)
+        arc2.quadTo(size - m - 3, size * 0.62, size - m, size - m)
+        painter.drawPath(arc2)
+
+    elif kind == "sliders":
+        y1, y2, y3 = size * 0.28, size * 0.52, size * 0.76
+        painter.drawLine(int(m), int(y1), int(size - m), int(y1))
+        painter.drawLine(int(m), int(y2), int(size - m), int(y2))
+        painter.drawLine(int(m), int(y3), int(size - m), int(y3))
+        painter.setBrush(QColor(BG_SURFACE))
+        painter.drawEllipse(QRectF(size * 0.62 - 2.4, y1 - 2.4, 4.8, 4.8))
+        painter.drawEllipse(QRectF(size * 0.36 - 2.4, y2 - 2.4, 4.8, 4.8))
+        painter.drawEllipse(QRectF(size * 0.68 - 2.4, y3 - 2.4, 4.8, 4.8))
+
+    elif kind == "photo":
+        painter.drawRoundedRect(QRectF(m, m + 1, w, w - 1), 2.5, 2.5)
+        painter.drawEllipse(QRectF(m + 3, m + 4, 3.2, 3.2))
+        hills = QPainterPath()
+        hills.moveTo(m + 1.5, size - m - 0.5)
+        hills.lineTo(m + w * 0.42, size * 0.58)
+        hills.lineTo(m + w * 0.65, size * 0.72)
+        hills.lineTo(m + w * 0.85, size * 0.52)
+        hills.lineTo(size - m - 1.5, size - m - 0.5)
+        painter.drawPath(hills)
+
+    elif kind == "plus":
+        c = size / 2
+        painter.drawLine(int(c), int(m + 1), int(c), int(size - m - 1))
+        painter.drawLine(int(m + 1), int(c), int(size - m - 1), int(c))
+
+    elif kind == "key":
+        painter.drawEllipse(QRectF(m, m + 2, 6.5, 6.5))
+        painter.drawLine(int(m + 6.5), int(m + 5.2), int(size - m), int(m + 5.2))
+        painter.drawLine(int(size - m - 2), int(m + 5.2), int(size - m - 2), int(m + 8.5))
+        painter.drawLine(int(size - m), int(m + 5.2), int(size - m), int(m + 8.5))
+
+    elif kind == "copy":
+        painter.drawRoundedRect(QRectF(m + 3, m, w - 3, w - 3), 2, 2)
+        painter.drawLine(int(m), int(m + 3), int(m), int(size - m))
+        painter.drawLine(int(m), int(size - m), int(size - m - 3), int(size - m))
+
+    elif kind == "hash":
+        painter.drawLine(int(m + 3), int(m), int(m + 1.5), int(size - m))
+        painter.drawLine(int(size - m - 1.5), int(m), int(size - m - 3), int(size - m))
+        painter.drawLine(int(m), int(m + 4), int(size - m), int(m + 4))
+        painter.drawLine(int(m), int(size - m - 4), int(size - m), int(size - m - 4))
+
+    elif kind == "send":
+        path = QPainterPath()
+        path.moveTo(m, m + 1)
+        path.lineTo(size - m, size / 2)
+        path.lineTo(m, size - m - 1)
+        path.lineTo(m + 2.5, size / 2)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+    elif kind == "logout":
+        painter.drawLine(int(m + 5), int(m), int(m), int(m))
+        painter.drawLine(int(m), int(m), int(m), int(size - m))
+        painter.drawLine(int(m), int(size - m), int(m + 5), int(size - m))
+        c = size / 2
+        painter.drawLine(int(m + 4), int(c), int(size - m), int(c))
+        painter.drawLine(int(size - m - 3), int(c - 3), int(size - m), int(c))
+        painter.drawLine(int(size - m - 3), int(c + 3), int(size - m), int(c))
+
+    elif kind == "search":
+        painter.drawEllipse(QRectF(m, m, 8.5, 8.5))
+        painter.drawLine(int(m + 7.5), int(m + 7.5), int(size - m), int(size - m))
+
+    elif kind == "smile":
+        painter.drawEllipse(QRectF(m, m, w, w))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(size * 0.36, size * 0.38, 2.0, 2.0))
+        painter.drawEllipse(QRectF(size * 0.58, size * 0.38, 2.0, 2.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        smile_path = QPainterPath()
+        smile_path.moveTo(size * 0.33, size * 0.58)
+        smile_path.quadTo(size * 0.50, size * 0.74, size * 0.67, size * 0.58)
+        painter.drawPath(smile_path)
+
+    elif kind == "gif":
+        painter.drawRoundedRect(QRectF(m - 0.5, m + 2, w + 1, w - 4), 3, 3)
+        painter.drawLine(int(size * 0.38), int(m + 5.5), int(size * 0.38), int(size - m - 5.5))
+        painter.drawLine(int(size * 0.62), int(m + 5.5), int(size * 0.62), int(size - m - 5.5))
+
+    painter.end()
+    return QIcon(pixmap)
 
 
-def init_db() -> None:
-    if not USE_PG:
-        db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
-    with closing(db()) as conn, conn:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                name_lower TEXT NOT NULL UNIQUE,
-                salt BLOB NOT NULL,
-                pw_hash BLOB NOT NULL,
-                created REAL NOT NULL,
-                display_name TEXT NOT NULL DEFAULT '',
-                status_note TEXT NOT NULL DEFAULT 'Available',
-                bio TEXT NOT NULL DEFAULT '',
-                avatar_color TEXT NOT NULL DEFAULT '#5e6ad2',
-                avatar_b64 TEXT,
-                banner_color TEXT NOT NULL DEFAULT '#1f2430',
-                banner_kind TEXT NOT NULL DEFAULT 'color',
-                banner_b64 TEXT,
-                gradient_mode TEXT NOT NULL DEFAULT 'none',
-                gradient_effect TEXT NOT NULL DEFAULT 'smooth',
-                gradient_colors_json TEXT NOT NULL DEFAULT '["#5e6ad2","#0ea5e9"]',
-                updated_at REAL NOT NULL DEFAULT 0
-            )"""
-        )
-        _ensure_column(conn, "users", "display_name", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(conn, "users", "status_note", "TEXT NOT NULL DEFAULT 'Available'")
-        _ensure_column(conn, "users", "bio", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(conn, "users", "avatar_color", "TEXT NOT NULL DEFAULT '#5e6ad2'")
-        _ensure_column(conn, "users", "avatar_b64", "TEXT")
-        _ensure_column(conn, "users", "banner_color", "TEXT NOT NULL DEFAULT '#1f2430'")
-        _ensure_column(conn, "users", "banner_kind", "TEXT NOT NULL DEFAULT 'color'")
-        _ensure_column(conn, "users", "banner_b64", "TEXT")
-        _ensure_column(conn, "users", "gradient_mode", "TEXT NOT NULL DEFAULT 'none'")
-        _ensure_column(conn, "users", "gradient_effect", "TEXT NOT NULL DEFAULT 'smooth'")
-        _ensure_column(conn, "users", "gradient_colors_json", "TEXT NOT NULL DEFAULT '[\"#5e6ad2\",\"#0ea5e9\"]'")
-        _ensure_column(conn, "users", "updated_at", "REAL NOT NULL DEFAULT 0")
+# ---------- Local Storage & Image Helpers ----------
 
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                room_code TEXT NOT NULL,
-                sender_name TEXT NOT NULL,
-                sender_lower TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                text TEXT NOT NULL,
-                time_str TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                edited_at REAL,
-                attachment_json TEXT,
-                mentions_json TEXT NOT NULL DEFAULT '[]',
-                deleted INTEGER NOT NULL DEFAULT 0,
-                deleted_by TEXT
-            )"""
-        )
-        if USE_PG:
-            # echivalent pentru rowid din SQLite (ordine stabila a mesajelor)
-            conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_room_time ON messages(room_code, created_at)")
-
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_lower TEXT NOT NULL,
-                username TEXT NOT NULL,
-                created REAL NOT NULL,
-                expires_at REAL NOT NULL
-            )"""
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_lower)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
-
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS login_attempts (
-                key_lower TEXT PRIMARY KEY,
-                fail_count INTEGER NOT NULL DEFAULT 0,
-                first_fail_ts REAL NOT NULL DEFAULT 0
-            )"""
-        )
-
-        # Tabel nou pentru persistarea prieteniilor și cererilor offline
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS friendships (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                from_user TEXT NOT NULL,
-                from_lower TEXT NOT NULL,
-                to_user TEXT NOT NULL,
-                to_lower TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL,
-                UNIQUE(from_lower, to_lower)
-            )"""
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_to ON friendships(to_lower, status)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_from ON friendships(from_lower, status)")
-
-        # Membri per cameră (sursa unică de adevăr pentru lista/numărul de membri)
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS room_members (
-                room_code TEXT NOT NULL,
-                user_lower TEXT NOT NULL,
-                username TEXT NOT NULL,
-                joined_at REAL NOT NULL,
-                PRIMARY KEY (room_code, user_lower)
-            )"""
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_lower)")
-
-        # Creatorul camerei (singurul care poate schimba poza camerei)
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS room_owners (
-                room_code TEXT PRIMARY KEY,
-                owner TEXT NOT NULL,
-                owner_lower TEXT NOT NULL,
-                created_at REAL NOT NULL
-            )"""
-        )
-
-        # Poza camerei (partajata de toti membrii)
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS room_avatars (
-                room_code TEXT PRIMARY KEY,
-                avatar_b64 TEXT NOT NULL,
-                updated_by TEXT,
-                updated_at REAL NOT NULL
-            )"""
-        )
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
 
-init_db()
+def save_json(path, data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
-# ---------- Utilitare securitate și validare ----------
-
-def hash_password(password: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
-
-
-def _hash_token(raw_token: str) -> str:
-    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+def size_setting(settings, key, default):
+    value = settings.get(key, default)
+    return value if isinstance(value, int) and 400 <= value <= 4000 else default
 
 
-def clean_name(raw: str) -> str:
-    name = (raw or "").strip()
-    if not NAME_RE.match(name):
-        raise HTTPException(
-            400,
-            "Numele trebuie să aibă 3–20 de caractere: litere, cifre, _ . - (fără spații).",
-        )
-    return name
+def generate_chat_code():
+    alphabet = string.ascii_uppercase + string.digits
+    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
+    return f"{part1}-{part2}"
 
 
-def new_token(name: str) -> str:
-    token = secrets.token_urlsafe(32)
-    t_hash = _hash_token(token)
-    now = time.time()
-    expires_at = now + TOKEN_TTL_SECONDS
-    with closing(db()) as conn, conn:
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
-        conn.execute(
-            """INSERT INTO sessions (token_hash, user_lower, username, created, expires_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (t_hash, name.casefold(), name, now, expires_at),
-        )
-    return token
-
-
-def resolve_token(token: Optional[str]) -> Optional[str]:
-    if not token or not isinstance(token, str):
+def image_file_to_b64(file_path, max_px=256):
+    img = QImage(file_path)
+    if img.isNull():
         return None
-    cleaned = token.strip()
-    if not cleaned:
-        return None
-    t_hash = _hash_token(cleaned)
-    now = time.time()
-    with closing(db()) as conn, conn:
-        row = conn.execute(
-            "SELECT username, expires_at FROM sessions WHERE token_hash = ?",
-            (t_hash,),
-        ).fetchone()
-        if not row:
-            return None
-        if float(row["expires_at"]) <= now:
-            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (t_hash,))
-            return None
-        return str(row["username"])
-
-
-def extract_bearer_or_query_token(authorization: Optional[str], query_token: Optional[str] = None) -> Optional[str]:
-    if authorization and isinstance(authorization, str):
-        parts = authorization.strip().split(" ", 1)
-        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
-            return parts[1].strip()
-    if query_token and isinstance(query_token, str) and query_token.strip():
-        return query_token.strip()
-    return None
-
-
-def require_auth_user(authorization: Optional[str], query_token: Optional[str] = None) -> str:
-    tok = extract_bearer_or_query_token(authorization, query_token)
-    user = resolve_token(tok)
-    if not user:
-        raise HTTPException(401, "Autentificare necesară (token invalid sau expirat).")
-    return user
-
-
-def revoke_token(token: Optional[str]) -> None:
-    if not token or not isinstance(token, str):
-        return
-    t_hash = _hash_token(token.strip())
-    with closing(db()) as conn, conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (t_hash,))
-
-
-def _check_single_throttle(conn: sqlite3.Connection, key: str, max_attempts: int, now: float) -> None:
-    row = conn.execute(
-        "SELECT fail_count, first_fail_ts FROM login_attempts WHERE key_lower = ?",
-        (key,),
-    ).fetchone()
-    if not row:
-        return
-    count = int(row["fail_count"])
-    start = float(row["first_fail_ts"])
-    if now - start > 60:
-        conn.execute("DELETE FROM login_attempts WHERE key_lower = ?", (key,))
-    elif count >= max_attempts:
-        raise HTTPException(429, "Prea multe încercări greșite. Așteaptă un minut.")
-
-
-def check_throttle(user_key: str, client_ip: str = "") -> None:
-    now = time.time()
-    with closing(db()) as conn, conn:
-        if user_key:
-            _check_single_throttle(conn, f"u:{user_key}", 5, now)
-        if client_ip:
-            _check_single_throttle(conn, f"ip:{client_ip}", 15, now)
-
-
-def _record_single_fail(conn: sqlite3.Connection, key: str, now: float) -> None:
-    row = conn.execute(
-        "SELECT fail_count, first_fail_ts FROM login_attempts WHERE key_lower = ?",
-        (key,),
-    ).fetchone()
-    if not row or (now - float(row["first_fail_ts"]) > 60):
-        count, start = 1, now
-    else:
-        count = int(row["fail_count"]) + 1
-        start = float(row["first_fail_ts"])
-    conn.execute(
-        """INSERT INTO login_attempts (key_lower, fail_count, first_fail_ts)
-           VALUES (?, ?, ?)
-           ON CONFLICT(key_lower) DO UPDATE SET
-               fail_count = excluded.fail_count,
-               first_fail_ts = excluded.first_fail_ts""",
-        (key, count, start),
+    scaled = img.scaled(
+        max_px,
+        max_px,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
     )
+    if scaled.width() > max_px or scaled.height() > max_px:
+        x = max(0, (scaled.width() - max_px) // 2)
+        y = max(0, (scaled.height() - max_px) // 2)
+        scaled = scaled.copy(x, y, min(max_px, scaled.width()), min(max_px, scaled.height()))
+
+    byte_array = QByteArray()
+    buf = QBuffer(byte_array)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    scaled.save(buf, "PNG")
+    buf.close()
+    return base64.b64encode(bytes(byte_array)).decode("ascii")
 
 
-def record_fail(user_key: str, client_ip: str = "") -> None:
-    now = time.time()
-    with closing(db()) as conn, conn:
-        if user_key:
-            _record_single_fail(conn, f"u:{user_key}", now)
-        if client_ip:
-            _record_single_fail(conn, f"ip:{client_ip}", now)
+def b64_to_circular_pixmap(b64_str, size):
+    if not b64_str or not isinstance(b64_str, str):
+        return None
+    try:
+        raw = base64.b64decode(b64_str, validate=True)
+    except Exception:
+        return None
+    img = QImage()
+    if not img.loadFromData(raw):
+        return None
+
+    scaled = img.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    if scaled.width() > size or scaled.height() > size:
+        x = max(0, (scaled.width() - size) // 2)
+        y = max(0, (scaled.height() - size) // 2)
+        scaled = scaled.copy(x, y, size, size)
+
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    path.addEllipse(QRectF(0, 0, size, size))
+    painter.setClipPath(path)
+    painter.drawImage(0, 0, scaled)
+    painter.end()
+    return out
 
 
-def clear_fail(user_key: str) -> None:
-    if not user_key:
-        return
-    with closing(db()) as conn, conn:
-        conn.execute("DELETE FROM login_attempts WHERE key_lower = ?", (f"u:{user_key}",))
+def prepare_media_attachment(file_path, max_dim=480):
+    path_obj = Path(file_path)
+    if not path_obj.exists() or not path_obj.is_file():
+        return None, "File not found."
+    ext = path_obj.suffix.lower()
+    try:
+        raw = path_obj.read_bytes()
+    except OSError:
+        return None, "Unable to read the selected file."
+
+    if ext == ".gif":
+        if len(raw) > MAX_GIF_BYTES:
+            return None, "GIF file is too large (max 10 MB)."
+        test_img = QImage()
+        if not test_img.loadFromData(raw):
+            return None, "Invalid GIF file."
+        return {
+            "kind": "gif",
+            "name": path_obj.name,
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+        }, None
+
+    img = QImage(file_path)
+    if img.isNull():
+        return None, "Unsupported or corrupted image file."
+    if img.width() > max_dim or img.height() > max_dim:
+        img = img.scaled(
+            max_dim,
+            max_dim,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    byte_array = QByteArray()
+    buf = QBuffer(byte_array)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    buf.close()
+    png_bytes = bytes(byte_array)
+    if len(png_bytes) > MAX_MEDIA_BYTES:
+        scaled_sm = img.scaled(
+            320,
+            320,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        ba2 = QByteArray()
+        buf2 = QBuffer(ba2)
+        buf2.open(QIODevice.OpenModeFlag.WriteOnly)
+        scaled_sm.save(buf2, "PNG")
+        buf2.close()
+        png_bytes = bytes(ba2)
+    return {
+        "kind": "image",
+        "name": path_obj.name,
+        "data_b64": base64.b64encode(png_bytes).decode("ascii"),
+    }, None
 
 
-async def allow_ws_action(user_lower: str, bucket: str, max_calls: int, window_sec: float) -> bool:
-    """Rate limiter în memorie pe utilizator și tip de acțiune WebSocket."""
-    now = time.monotonic()
-    async with state_lock:
-        user_buckets = ws_rate_state.setdefault(user_lower, {})
-        timestamps = user_buckets.get(bucket, [])
-        fresh = [ts for ts in timestamps if now - ts <= window_sec]
-        if len(fresh) >= max_calls:
-            user_buckets[bucket] = fresh
-            return False
-        fresh.append(now)
-        user_buckets[bucket] = fresh
-        return True
-
-
-def _strip_data_uri(b64_str: str) -> str:
+def _strip_b64_prefix(b64_str):
     s = b64_str.strip()
     if s.startswith("data:") and ";base64," in s:
         s = s.split(";base64,", 1)[1].strip()
     return s
 
 
-def detect_image_kind(data: bytes) -> Optional[str]:
-    """Verifică semnătura binară (magic bytes) pentru PNG, JPEG, GIF și WebP."""
-    if not data or len(data) < 12:
+def b64_to_scaled_pixmap(b64_str, max_w=320, max_h=240):
+    if not b64_str or not isinstance(b64_str, str):
         return None
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        return "image"
-    return None
-
-
-def sanitize_media_b64(
-    raw_b64: Any,
-    max_len: int,
-    allowed_kinds: Optional[Set[str]] = None,
-) -> Optional[str]:
-    if not isinstance(raw_b64, str) or not raw_b64.strip():
-        return None
-    clean = _strip_data_uri(raw_b64)
-    if len(clean) > max_len:
-        return None
-    compact = re.sub(r"\s+", "", clean)
-    if not compact or len(compact) % 4 != 0:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9+/=]+", compact):
-        return None
+    clean_b64 = _strip_b64_prefix(b64_str)
     try:
-        decoded = base64.b64decode(compact, validate=True)
+        raw = base64.b64decode(clean_b64, validate=False)
     except Exception:
         return None
-    if not decoded:
+    img = QImage()
+    if not img.loadFromData(raw):
         return None
-    detected_kind = detect_image_kind(decoded)
-    if detected_kind is None:
+    pm = QPixmap.fromImage(img)
+    if pm.isNull():
         return None
-    if allowed_kinds is not None and detected_kind not in allowed_kinds:
-        return None
-    return compact
-
-
-def sanitize_hex_color(raw_color: Any, fallback: str) -> str:
-    if isinstance(raw_color, str) and HEX_COLOR_RE.match(raw_color.strip()):
-        return raw_color.strip().lower()
-    return fallback
-
-
-def sanitize_gradient_colors(raw_colors: Any) -> List[str]:
-    defaults = ["#5e6ad2", "#0ea5e9", "#a855f7"]
-    if not isinstance(raw_colors, list):
-        return defaults
-    cleaned: List[str] = []
-    for item in raw_colors[:6]:
-        if isinstance(item, str) and HEX_COLOR_RE.match(item.strip()):
-            cleaned.append(item.strip().lower())
-    return cleaned if len(cleaned) >= 2 else defaults
-
-
-def sanitize_attachment(raw_att: Any) -> Optional[Dict[str, str]]:
-    if not isinstance(raw_att, dict):
-        return None
-    clean_b64 = sanitize_media_b64(raw_att.get("data_b64"), MAX_ATTACHMENT_B64)
-    if not clean_b64:
-        return None
-    decoded_kind = detect_image_kind(base64.b64decode(clean_b64, validate=True))
-    requested_kind = raw_att.get("kind")
-    if decoded_kind == "gif" or requested_kind == "gif":
-        kind = "gif" if decoded_kind == "gif" else "image"
-    else:
-        kind = "image"
-    att_name = raw_att.get("name")
-    clean_name_str = re.sub(r"[\x00-\x1f]", "", att_name.strip())[:120] if isinstance(att_name, str) else ""
-    return {
-        "kind": kind,
-        "name": clean_name_str,
-        "data_b64": clean_b64,
-    }
-
-
-def extract_room_and_text(raw_text: str) -> Tuple[str, str]:
-    room_code = "GLOBAL-0001"
-    clean_text = raw_text
-    match = re.match(r"^\[ROOM:([A-Z0-9\-]{4,20})\]\s*(.*)$", raw_text, re.DOTALL)
-    if match:
-        room_code = match.group(1).upper()
-        clean_text = match.group(2)
-    return room_code, clean_text
-
-
-def extract_mentions(text: str) -> List[str]:
-    if not text:
-        return []
-    found: List[str] = []
-    seen = set()
-    for m in re.finditer(r"(?<![\w.\-])@([\w.\-]{3,20})", text):
-        uname = m.group(1)
-        low = uname.casefold()
-        if low not in seen:
-            seen.add(low)
-            found.append(uname)
-    return found
-
-
-def _row_to_profile(row: sqlite3.Row) -> Dict[str, Any]:
-    try:
-        grad_colors = json.loads(row["gradient_colors_json"] or "[]")
-    except Exception:
-        grad_colors = ["#5e6ad2", "#0ea5e9"]
-    grad_colors = sanitize_gradient_colors(grad_colors)
-
-    g_mode = row["gradient_mode"] if row["gradient_mode"] in ALLOWED_GRADIENT_MODES else "none"
-    g_effect = row["gradient_effect"] if row["gradient_effect"] in ALLOWED_GRADIENT_EFFECTS else "smooth"
-    b_kind = row["banner_kind"] if row["banner_kind"] in ("color", "image", "gif") else "color"
-    disp = (row["display_name"] or "").strip() or row["name"]
-
-    return {
-        "username": row["name"],
-        "display_name": disp,
-        "status_note": row["status_note"] if row["status_note"] is not None else "Available",
-        "bio": row["bio"] if row["bio"] is not None else "",
-        "avatar_color": sanitize_hex_color(row["avatar_color"], "#5e6ad2"),
-        "avatar_b64": row["avatar_b64"],
-        "banner_color": sanitize_hex_color(row["banner_color"], DEFAULT_BANNER_COLOR),
-        "banner_kind": b_kind,
-        "banner_b64": row["banner_b64"],
-        "gradient": {
-            "mode": g_mode,
-            "effect": g_effect,
-            "colors": grad_colors,
-        },
-        "updated_at": float(row["updated_at"] or 0),
-    }
-
-
-def get_user_profile(username: str) -> Optional[Dict[str, Any]]:
-    with closing(db()) as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE name_lower = ?",
-            ((username or "").strip().casefold(),),
-        ).fetchone()
-    if not row:
-        return None
-    return _row_to_profile(row)
-
-
-def get_profiles_for_usernames(usernames: List[str]) -> List[Dict[str, Any]]:
-    lowers = sorted({u.strip().casefold() for u in usernames if isinstance(u, str) and u.strip()})
-    if not lowers:
-        return []
-    placeholders = ",".join("?" for _ in lowers)
-    with closing(db()) as conn:
-        rows = conn.execute(
-            f"SELECT * FROM users WHERE name_lower IN ({placeholders}) ORDER BY name ASC",
-            lowers,
-        ).fetchall()
-    return [_row_to_profile(r) for r in rows]
-
-
-def _build_profile_event(username: str, profile: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "type": "profile_updated",
-        "username": username,
-        "display_name": profile["display_name"],
-        "avatar_b64": profile["avatar_b64"],
-        "profile": profile,
-    }
-
-
-def _message_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
-    deleted = bool(row["deleted"])
-    att = None
-    if not deleted and row["attachment_json"]:
-        try:
-            att = json.loads(row["attachment_json"])
-        except Exception:
-            att = None
-    try:
-        mentions = json.loads(row["mentions_json"] or "[]")
-    except Exception:
-        mentions = []
-    if not isinstance(mentions, list):
-        mentions = []
-
-    return {
-        "id": row["id"],
-        "room_code": row["room_code"],
-        "name": row["sender_name"],
-        "username": row["sender_name"],
-        "display_name": row["display_name"],
-        "text": "" if deleted else row["text"],
-        "time": row["time_str"],
-        "created_at": row["created_at"],
-        "edited_at": row["edited_at"],
-        "attachment": att,
-        "mentions": mentions,
-        "deleted": deleted,
-        "deleted_by": row["deleted_by"],
-    }
-
-
-def _prune_room_history(conn: sqlite3.Connection, room_code: str) -> None:
-    count_row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM messages WHERE room_code = ?",
-        (room_code,),
-    ).fetchone()
-    total = int(count_row["cnt"]) if count_row else 0
-    if total > MAX_HISTORY_PER_ROOM:
-        excess = total - MAX_HISTORY_PER_ROOM
-        conn.execute(
-            """DELETE FROM messages
-               WHERE id IN (
-                   SELECT id FROM messages
-                   WHERE room_code = ?
-                   ORDER BY created_at ASC, rowid ASC
-                   LIMIT ?
-               )""",
-            (room_code, excess),
+    if pm.width() > max_w or pm.height() > max_h:
+        pm = pm.scaled(
+            max_w,
+            max_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
         )
+    return pm
 
 
-# ---------- Membri camere (SQLite) ----------
+# ---------- Network & Workers ----------
 
-def db_add_room_members(username: str, room_codes: List[str]) -> List[str]:
-    """Adaugă utilizatorul ca membru în camere. Returnează camerele în care e membru NOU."""
-    low = username.casefold()
-    now = time.time()
-    newly: List[str] = []
-    with closing(db()) as conn, conn:
-        for rc in room_codes:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO room_members (room_code, user_lower, username, joined_at) VALUES (?, ?, ?, ?)",
-                (rc, low, username, now),
-            )
-            if cur.rowcount > 0:
-                newly.append(rc)
-        for rc in room_codes:
-            if rc != "GLOBAL-0001":
-                _ensure_room_owner(conn, rc, username)
-    return newly
+class ApiError(Exception):
+    pass
 
 
-def _ensure_room_owner(conn, room_code: str, username: str) -> str:
-    """Creatorul = primul din camera: autorul celui mai vechi mesaj (camere vechi),
-    altfel cel mai vechi membru (sau utilizatorul curent daca camera e noua)."""
-    row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
-    if row:
-        return str(row["owner"])
-    owner = None
-    first_msg = conn.execute(
-        "SELECT sender_name FROM messages WHERE room_code = ? ORDER BY created_at ASC LIMIT 1",
-        (room_code,),
-    ).fetchone()
-    if first_msg:
-        owner = str(first_msg["sender_name"])
-    if not owner:
-        first_member = conn.execute(
-            "SELECT username FROM room_members WHERE room_code = ? ORDER BY joined_at ASC LIMIT 1",
-            (room_code,),
-        ).fetchone()
-        owner = str(first_member["username"]) if first_member else username
-    conn.execute(
-        "INSERT OR IGNORE INTO room_owners (room_code, owner, owner_lower, created_at) VALUES (?, ?, ?, ?)",
-        (room_code, owner, owner.casefold(), time.time()),
+API_TOKEN = ""  # setat dupa autentificare; trimis ca Bearer (istoricul si membrii camerelor cer autentificare)
+
+
+def api_call(method, path, payload=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if API_TOKEN:
+        headers["Authorization"] = "Bearer " + API_TOKEN
+    request = urllib.request.Request(
+        API_URL + path,
+        data=data,
+        method=method,
+        headers=headers,
     )
-    row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
-    return str(row["owner"]) if row else owner
-
-
-def db_get_room_owner(room_code: str) -> Optional[str]:
-    with closing(db()) as conn:
-        row = conn.execute("SELECT owner FROM room_owners WHERE room_code = ?", (room_code,)).fetchone()
-    return str(row["owner"]) if row else None
-
-
-def db_remove_room_member(username: str, room_code: str) -> None:
-    with closing(db()) as conn, conn:
-        conn.execute(
-            "DELETE FROM room_members WHERE room_code = ? AND user_lower = ?",
-            (room_code, username.casefold()),
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = None
+        try:
+            detail = json.loads(error.read().decode("utf-8")).get("detail")
+        except Exception:
+            pass
+        if not isinstance(detail, str):
+            detail = f"Server error ({error.code})."
+        raise ApiError(detail)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ApiError(
+            "Unable to connect to the server. If the server was sleeping, wait one minute and retry."
         )
 
 
-def db_get_room_members(room_code: str) -> List[str]:
-    """Membri = cei înscriși în cameră + cei care au scris mesaje în ea (istoric existent)."""
-    with closing(db()) as conn:
-        rows = conn.execute(
-            """SELECT user_lower, username FROM room_members WHERE room_code = ?
-               UNION
-               SELECT sender_lower, sender_name FROM messages WHERE room_code = ?""",
-            (room_code, room_code),
-        ).fetchall()
-    unique: Dict[str, str] = {}
-    for r in rows:
-        unique.setdefault(str(r[0]), str(r[1]))
-    return sorted(unique.values(), key=lambda x: x.casefold())
+class CheckWorker(QThread):
+    result = pyqtSignal(str, object)
+
+    def __init__(self, user_name):
+        super().__init__()
+        self.user_name = user_name
+
+    def run(self):
+        try:
+            data = api_call("GET", "/check?name=" + quote(self.user_name))
+            self.result.emit(self.user_name, bool(data.get("taken")))
+        except Exception:
+            self.result.emit(self.user_name, None)
 
 
-def db_get_room_avatar(room_code: str) -> Optional[str]:
-    with closing(db()) as conn:
-        row = conn.execute("SELECT avatar_b64 FROM room_avatars WHERE room_code = ?", (room_code,)).fetchone()
-    return row["avatar_b64"] if row else None
+class AuthWorker(QThread):
+    success = pyqtSignal(str, object, str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, mode, user_name, password):
+        super().__init__()
+        self.mode = mode
+        self.user_name = user_name
+        self.password = password
+
+    def run(self):
+        try:
+            data = api_call(
+                "POST", "/" + self.mode, {"name": self.user_name, "password": self.password}
+            )
+            token = str(data.get("token") or "")
+            ws = open_ws(WS_URL + "?token=" + quote(token), open_timeout=30)
+            self.success.emit(data["name"], ws, token)
+        except ApiError as error:
+            self.failed.emit(str(error))
+        except Exception as error:
+            self.failed.emit(f"Connection failed: {error}")
 
 
-def db_set_room_avatar(room_code: str, avatar_b64: Optional[str], username: str) -> None:
-    with closing(db()) as conn:
-        with conn:
-            if avatar_b64:
-                conn.execute(
-                    "INSERT OR REPLACE INTO room_avatars (room_code, avatar_b64, updated_by, updated_at) VALUES (?, ?, ?, ?)",
-                    (room_code, avatar_b64, username, time.time()),
+class AutoLoginWorker(QThread):
+    success = pyqtSignal(str, object, str)
+    failed = pyqtSignal(str)
+
+    MIN_DISPLAY_SECONDS = 3.2
+
+    def __init__(self, user_name, token="", password=""):
+        super().__init__()
+        self.user_name = user_name
+        self.token = token
+        self.password = password
+
+    def _wait_remaining(self, start_ts):
+        elapsed = _time.monotonic() - start_ts
+        remaining = self.MIN_DISPLAY_SECONDS - elapsed
+        if remaining > 0:
+            self.msleep(int(remaining * 1000))
+
+    def run(self):
+        start_ts = _time.monotonic()
+        try:
+            active_token = self.token
+            resolved_name = self.user_name
+            if active_token:
+                try:
+                    ws = open_ws_verified(WS_URL + "?token=" + quote(active_token), open_timeout=20)
+                    self._wait_remaining(start_ts)
+                    self.success.emit(resolved_name, ws, active_token)
+                    return
+                except Exception:
+                    pass  # token expirat/invalid -> incercam cu parola salvata
+            if self.password:
+                data = api_call(
+                    "POST", "/login", {"name": self.user_name, "password": self.password}
                 )
-            else:
-                conn.execute("DELETE FROM room_avatars WHERE room_code = ?", (room_code,))
-
-
-async def _announce_new_member(username: str, new_rooms: List[str]) -> None:
-    for rc in new_rooms:
-        await broadcast_to_room(rc, {"type": "room_member_joined", "room_code": rc, "username": username})
-
-
-# ---------- Funcții Prietenii (SQLite) ----------
-
-def get_user_social_state(username: str) -> Dict[str, List[str]]:
-    u_low = username.casefold()
-    friends: List[str] = []
-    incoming: List[str] = []
-    outgoing: List[str] = []
-    with closing(db()) as conn:
-        rows = conn.execute(
-            """SELECT from_user, from_lower, to_user, to_lower, status
-               FROM friendships
-               WHERE from_lower = ? OR to_lower = ?""",
-            (u_low, u_low),
-        ).fetchall()
-    for r in rows:
-        st = r["status"]
-        if st == "accepted":
-            other = r["to_user"] if r["from_lower"] == u_low else r["from_user"]
-            if other.casefold() != u_low:
-                friends.append(other)
-        elif st == "pending":
-            if r["to_lower"] == u_low:
-                incoming.append(r["from_user"])
-            elif r["from_lower"] == u_low:
-                outgoing.append(r["to_user"])
-    return {
-        "friends": sorted(set(friends), key=str.casefold),
-        "incoming_requests": sorted(set(incoming), key=str.casefold),
-        "outgoing_requests": sorted(set(outgoing), key=str.casefold),
-    }
-
-
-def db_send_friend_request(from_user: str, to_user_raw: str) -> Tuple[str, Optional[str]]:
-    """Returnează (status_code, exact_target_username)."""
-    f_low = from_user.casefold()
-    t_low = to_user_raw.strip().casefold()
-    if not t_low or f_low == t_low:
-        return "invalid", None
-    now = time.time()
-    with closing(db()) as conn, conn:
-        target_row = conn.execute(
-            "SELECT name FROM users WHERE name_lower = ?",
-            (t_low,),
-        ).fetchone()
-        if not target_row:
-            return "not_found", None
-        exact_target = str(target_row["name"])
-
-        existing = conn.execute(
-            """SELECT id, from_lower, to_lower, status FROM friendships
-               WHERE (from_lower = ? AND to_lower = ?) OR (from_lower = ? AND to_lower = ?)""",
-            (f_low, t_low, t_low, f_low),
-        ).fetchone()
-
-        if existing:
-            if existing["status"] == "accepted":
-                return "already_friends", exact_target
-            if existing["from_lower"] == t_low and existing["to_lower"] == f_low:
-                # Celălalt utilizator trimisese deja cerere -> acceptăm automat
-                conn.execute(
-                    "UPDATE friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
-                    (now, existing["id"]),
-                )
-                return "auto_accepted", exact_target
-            return "already_pending", exact_target
-
-        conn.execute(
-            """INSERT INTO friendships (from_user, from_lower, to_user, to_lower, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
-            (from_user, f_low, exact_target, t_low, now, now),
-        )
-        return "sent", exact_target
-
-
-def db_respond_friend_request(current_user: str, sender_raw: str, accept: bool) -> Optional[str]:
-    c_low = current_user.casefold()
-    s_low = sender_raw.strip().casefold()
-    now = time.time()
-    with closing(db()) as conn, conn:
-        row = conn.execute(
-            """SELECT id, from_user FROM friendships
-               WHERE from_lower = ? AND to_lower = ? AND status = 'pending'""",
-            (s_low, c_low),
-        ).fetchone()
-        if not row:
-            return None
-        exact_sender = str(row["from_user"])
-        if accept:
-            conn.execute(
-                "UPDATE friendships SET status = 'accepted', updated_at = ? WHERE id = ?",
-                (now, row["id"]),
-            )
-        else:
-            conn.execute("DELETE FROM friendships WHERE id = ?", (row["id"],))
-        return exact_sender
-
-
-def db_remove_friendship(current_user: str, other_raw: str) -> None:
-    c_low = current_user.casefold()
-    o_low = other_raw.strip().casefold()
-    with closing(db()) as conn, conn:
-        conn.execute(
-            """DELETE FROM friendships
-               WHERE (from_lower = ? AND to_lower = ?) OR (from_lower = ? AND to_lower = ?)""",
-            (c_low, o_low, o_low, c_low),
-        )
-
-
-# ---------- Modele Pydantic ----------
-
-class Credentials(BaseModel):
-    name: str
-    password: str
-
-
-class TokenPayload(BaseModel):
-    token: str
-
-
-class ProfileUpdatePayload(BaseModel):
-    token: str
-    display_name: Optional[str] = None
-    status_note: Optional[str] = None
-    bio: Optional[str] = None
-    avatar_color: Optional[str] = None
-    avatar_b64: Optional[str] = None
-    clear_avatar: bool = False
-    banner_color: Optional[str] = None
-    banner_kind: Optional[str] = None
-    banner_b64: Optional[str] = None
-    clear_banner: bool = False
-    gradient_mode: Optional[str] = None
-    gradient_effect: Optional[str] = None
-    gradient_colors: Optional[List[str]] = None
-
-
-class DeleteMessagePayload(BaseModel):
-    token: str
-    message_id: str
-    room_code: Optional[str] = None
-
-
-class PingPayload(BaseModel):
-    token: str
-    room_code: str = "GLOBAL-0001"
-    target_username: Optional[str] = None
-    note: Optional[str] = None
-
-
-# ---------- Broadcast & Notificări WebSocket ----------
-
-async def _send_safe(ws: WebSocket, payload: Dict[str, Any]) -> bool:
-    try:
-        await ws.send_text(json.dumps(payload, ensure_ascii=False))
-        return True
-    except Exception:
-        return False
-
-
-async def broadcast_all(payload: Dict[str, Any], exclude: Optional[WebSocket] = None) -> int:
-    async with state_lock:
-        targets = [ws for ws in list(clients.keys()) if ws is not exclude]
-    stale: List[WebSocket] = []
-    delivered = 0
-    for ws in targets:
-        if await _send_safe(ws, payload):
-            delivered += 1
-        else:
-            stale.append(ws)
-    if stale:
-        async with state_lock:
-            for ws in stale:
-                clients.pop(ws, None)
-    return delivered
-
-
-async def broadcast_to_room(room_code: str, payload: Dict[str, Any], exclude: Optional[WebSocket] = None) -> int:
-    """Trimite evenimentul DOAR către clienții abonați la camera respectivă."""
-    code = (room_code or "GLOBAL-0001").strip().upper()
-    async with state_lock:
-        targets = [
-            ws for ws, meta in clients.items()
-            if ws is not exclude and code in meta.get("rooms", set())
-        ]
-    stale: List[WebSocket] = []
-    delivered = 0
-    for ws in targets:
-        if await _send_safe(ws, payload):
-            delivered += 1
-        else:
-            stale.append(ws)
-    if stale:
-        async with state_lock:
-            for ws in stale:
-                clients.pop(ws, None)
-    return delivered
-
-
-async def send_to_user(target_username: str, payload: Dict[str, Any]) -> int:
-    low = (target_username or "").strip().casefold()
-    if not low:
-        return 0
-    async with state_lock:
-        targets = [
-            ws for ws, meta in clients.items()
-            if str(meta.get("name", "")).casefold() == low
-        ]
-    sent = 0
-    stale: List[WebSocket] = []
-    for ws in targets:
-        if await _send_safe(ws, payload):
-            sent += 1
-        else:
-            stale.append(ws)
-    if stale:
-        async with state_lock:
-            for ws in stale:
-                clients.pop(ws, None)
-    return sent
-
-
-async def push_profile_to_user(target_username: str, about_username: str) -> None:
-    """Trimite profilul (avatar, culoare, nume afisat) al lui `about_username` catre `target_username`,
-    ca sa apara corect in cereri de prietenie / lista de prieteni."""
-    if not target_username or not about_username:
-        return
-    prof = await asyncio.to_thread(get_user_profile, about_username)
-    if not prof:
-        return
-    await send_to_user(target_username, {
-        "type": "profile_response",
-        "username": about_username,
-        "profile": prof,
-    })
-
-
-async def _online_usernames_snapshot() -> List[str]:
-    async with state_lock:
-        unique: Dict[str, str] = {}
-        for meta in clients.values():
-            uname = str(meta.get("name") or "")
-            if uname:
-                unique[uname.casefold()] = uname
-        return sorted(unique.values(), key=lambda s: s.casefold())
-
-
-async def _active_sockets_count() -> int:
-    async with state_lock:
-        return len(clients)
-
-
-async def _broadcast_presence() -> None:
-    online_users = await _online_usernames_snapshot()
-    await broadcast_all({
-        "type": "presence_update",
-        "online_count": len(online_users),
-        "online_users": online_users,
-    })
-
-
-# ---------- Endpoint-uri HTTP ----------
-
-@app.get("/")
-async def home():
-    online_users = await _online_usernames_snapshot()
-    sockets_count = await _active_sockets_count()
-    return {
-        "status": "ok",
-        "version": "2.3.0",
-        "online": len(online_users),
-        "active_sockets": sockets_count,
-    }
-
-
-@app.get("/health")
-async def health():
-    def _ping_db():
-        with closing(db()) as conn:
-            conn.execute("SELECT 1").fetchone()
-
-    try:
-        await asyncio.to_thread(_ping_db)
-        return {"status": "healthy", "db": "postgres" if USE_PG else "sqlite", "timestamp": time.time()}
-    except Exception as exc:
-        raise HTTPException(503, f"Baza de date indisponibilă: {exc}")
-
-
-@app.get("/check")
-async def check_name(name: str):
-    """Verifică dacă un nume de utilizator este valid și deja înregistrat."""
-    clean = (name or "").strip()
-    if not NAME_RE.match(clean):
-        return {"valid": False, "taken": False}
-
-    def _query():
-        with closing(db()) as conn:
-            return conn.execute(
-                "SELECT 1 FROM users WHERE name_lower = ?",
-                (clean.casefold(),),
-            ).fetchone()
-
-    row = await asyncio.to_thread(_query)
-    return {"valid": True, "taken": row is not None}
-
-
-@app.post("/register")
-async def register(creds: Credentials, request: Request):
-    client_ip = request.client.host if request.client else ""
-    await asyncio.to_thread(check_throttle, "", client_ip)
-    name = clean_name(creds.name)
-    if not MIN_PASSWORD <= len(creds.password) <= MAX_PASSWORD:
-        raise HTTPException(
-            400,
-            f"Parola trebuie să aibă între {MIN_PASSWORD} și {MAX_PASSWORD} caractere.",
-        )
-
-    def _create_user():
-        salt = os.urandom(16)
-        pw_hash = hash_password(creds.password, salt)
-        now = time.time()
-        default_color = "#5e6ad2"
-        with closing(db()) as conn, conn:
-            conn.execute(
-                """INSERT INTO users (
-                    name, name_lower, salt, pw_hash, created,
-                    display_name, status_note, bio, avatar_color,
-                    banner_color, banner_kind, gradient_mode, gradient_effect,
-                    gradient_colors_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'Available', '', ?, ?, 'color', 'none', 'smooth', ?, ?)""",
-                (
-                    name,
-                    name.casefold(),
-                    salt,
-                    pw_hash,
-                    now,
-                    name,
-                    default_color,
-                    DEFAULT_BANNER_COLOR,
-                    json.dumps([default_color, "#0ea5e9"]),
-                    now,
-                ),
-            )
-        token = new_token(name)
-        profile = get_user_profile(name)
-        return token, profile
-
-    try:
-        token, profile = await asyncio.to_thread(_create_user)
-    except DB_INTEGRITY_ERRORS:
-        await asyncio.to_thread(record_fail, "", client_ip)
-        raise HTTPException(409, "Numele este deja folosit.")
-
-    return {"name": name, "token": token, "profile": profile}
-
-
-@app.post("/login")
-async def login(creds: Credentials, request: Request):
-    key = (creds.name or "").strip().casefold()
-    client_ip = request.client.host if request.client else ""
-    await asyncio.to_thread(check_throttle, key, client_ip)
-
-    def _verify():
-        with closing(db()) as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE name_lower = ?",
-                (key,),
-            ).fetchone()
-        salt = row["salt"] if row else b"\x00" * 16
-        candidate = hash_password((creds.password or "")[:MAX_PASSWORD], salt)
-        if row is None or not hmac.compare_digest(candidate, row["pw_hash"]):
-            record_fail(key, client_ip)
-            return None
-        clear_fail(key)
-        token = new_token(row["name"])
-        return {"name": row["name"], "token": token, "profile": _row_to_profile(row)}
-
-    result = await asyncio.to_thread(_verify)
-    if result is None:
-        raise HTTPException(401, "Nume sau parolă greșită.")
-    return result
-
-
-@app.post("/logout")
-async def logout(payload: TokenPayload):
-    """Invalidează sesiunea/token-ul curent."""
-    await asyncio.to_thread(revoke_token, payload.token)
-    return {"status": "ok"}
-
-
-@app.get("/profiles")
-async def read_profiles(
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-):
-    """Returnează profilurile prietenilor și ale utilizatorilor relevanți (autentificat)."""
-    current_user = await asyncio.to_thread(require_auth_user, authorization, token)
-    online_users = await _online_usernames_snapshot()
-
-    def _fetch():
-        social = get_user_social_state(current_user)
-        targets = (
-            [current_user]
-            + social["friends"]
-            + social["incoming_requests"]
-            + social["outgoing_requests"]
-            + online_users
-        )
-        return get_profiles_for_usernames(targets)
-
-    profiles = await asyncio.to_thread(_fetch)
-    return {
-        "profiles": profiles,
-        "by_username": {p["username"].casefold(): p for p in profiles},
-    }
-
-
-@app.get("/profile/{username}")
-async def read_profile(
-    username: str,
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-):
-    """Returnează profilul complet al unui utilizator (necesită autentificare)."""
-    await asyncio.to_thread(require_auth_user, authorization, token)
-    profile = await asyncio.to_thread(get_user_profile, username)
-    if not profile:
-        raise HTTPException(404, "Utilizatorul nu a fost găsit.")
-    return {"profile": profile}
-
-
-@app.post("/profile/update")
-async def update_profile(payload: ProfileUpdatePayload):
-    """Actualizează profilul (nume afișat, status, bio, avatar, banner culoare/imagine/GIF, gradient)."""
-    username = await asyncio.to_thread(resolve_token, payload.token)
-    if not username:
-        raise HTTPException(401, "Token invalid sau expirat. Reconectează-te.")
-
-    def _apply_update():
-        current = get_user_profile(username)
-        if not current:
-            raise HTTPException(404, "Contul nu există.")
-
-        disp = current["display_name"]
-        if payload.display_name is not None:
-            cleaned_disp = payload.display_name.strip()[:MAX_DISPLAY_NAME]
-            disp = cleaned_disp if cleaned_disp else username
-
-        status_note = current["status_note"]
-        if payload.status_note is not None:
-            status_note = payload.status_note.strip()[:MAX_STATUS_NOTE]
-
-        bio = current["bio"]
-        if payload.bio is not None:
-            bio = payload.bio.strip()[:MAX_BIO]
-
-        avatar_color = current["avatar_color"]
-        if payload.avatar_color is not None:
-            avatar_color = sanitize_hex_color(payload.avatar_color, avatar_color)
-
-        avatar_b64 = current["avatar_b64"]
-        if payload.clear_avatar:
-            avatar_b64 = None
-        elif payload.avatar_b64 is not None:
-            san_av = sanitize_media_b64(payload.avatar_b64, MAX_AVATAR_B64)
-            if payload.avatar_b64.strip() and not san_av:
-                raise HTTPException(400, "Imaginea de avatar este invalidă sau prea mare.")
-            avatar_b64 = san_av
-
-        banner_color = current["banner_color"]
-        if payload.banner_color is not None:
-            banner_color = sanitize_hex_color(payload.banner_color, DEFAULT_BANNER_COLOR)
-
-        banner_b64 = current["banner_b64"]
-        banner_kind = current["banner_kind"]
-        if payload.clear_banner:
-            banner_b64 = None
-            banner_kind = "color"
-        else:
-            if payload.banner_b64 is not None:
-                san_ban = sanitize_media_b64(payload.banner_b64, MAX_BANNER_B64)
-                if payload.banner_b64.strip() and not san_ban:
-                    raise HTTPException(400, "Banner-ul (imagine/GIF) este invalid sau prea mare.")
-                banner_b64 = san_ban
-                if san_ban and payload.banner_kind in ("image", "gif"):
-                    banner_kind = payload.banner_kind
-                elif san_ban:
-                    banner_kind = "image"
-                else:
-                    banner_kind = "color"
-            if payload.banner_kind in ("color", "image", "gif"):
-                if payload.banner_kind == "color":
-                    banner_kind = "color"
-                elif banner_b64:
-                    banner_kind = payload.banner_kind
-
-        grad_mode = current["gradient"]["mode"]
-        if payload.gradient_mode is not None:
-            if payload.gradient_mode not in ALLOWED_GRADIENT_MODES:
-                raise HTTPException(400, "Mod de gradient invalid.")
-            grad_mode = payload.gradient_mode
-
-        grad_effect = current["gradient"]["effect"]
-        if payload.gradient_effect is not None:
-            if payload.gradient_effect not in ALLOWED_GRADIENT_EFFECTS:
-                raise HTTPException(400, "Efect de gradient invalid.")
-            grad_effect = payload.gradient_effect
-
-        grad_colors = current["gradient"]["colors"]
-        if payload.gradient_colors is not None:
-            grad_colors = sanitize_gradient_colors(payload.gradient_colors)
-
-        now = time.time()
-        with closing(db()) as conn, conn:
-            conn.execute(
-                """UPDATE users SET
-                    display_name = ?,
-                    status_note = ?,
-                    bio = ?,
-                    avatar_color = ?,
-                    avatar_b64 = ?,
-                    banner_color = ?,
-                    banner_kind = ?,
-                    banner_b64 = ?,
-                    gradient_mode = ?,
-                    gradient_effect = ?,
-                    gradient_colors_json = ?,
-                    updated_at = ?
-                WHERE name_lower = ?""",
-                (
-                    disp,
-                    status_note,
-                    bio,
-                    avatar_color,
-                    avatar_b64,
-                    banner_color,
-                    banner_kind,
-                    banner_b64,
-                    grad_mode,
-                    grad_effect,
-                    json.dumps(grad_colors),
-                    now,
-                    username.casefold(),
-                ),
-            )
-        return get_user_profile(username)
-
-    updated_profile = await asyncio.to_thread(_apply_update)
-    await broadcast_all(_build_profile_event(username, updated_profile))
-    return {"status": "ok", "profile": updated_profile}
-
-
-@app.get("/messages/{room_code}")
-async def get_room_messages(
-    room_code: str,
-    limit: int = Query(default=100, ge=1, le=MAX_HISTORY_PER_ROOM),
-    include_deleted: bool = Query(default=True),
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-):
-    """Returnează istoricul mesajelor dintr-o cameră (necesită autentificare)."""
-    await asyncio.to_thread(require_auth_user, authorization, token)
-    code = (room_code or "").strip().upper()
-    if not ROOM_CODE_RE.match(code):
-        raise HTTPException(400, "Cod de cameră invalid.")
-
-    def _fetch():
-        with closing(db()) as conn:
-            if include_deleted:
-                rows = conn.execute(
-                    """SELECT * FROM messages
-                       WHERE room_code = ?
-                       ORDER BY created_at DESC, rowid DESC
-                       LIMIT ?""",
-                    (code, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM messages
-                       WHERE room_code = ? AND deleted = 0
-                       ORDER BY created_at DESC, rowid DESC
-                       LIMIT ?""",
-                    (code, limit),
-                ).fetchall()
-        return [_message_row_to_dict(r) for r in reversed(rows)]
-
-    items = await asyncio.to_thread(_fetch)
-    return {"room_code": code, "messages": items}
-
-
-@app.get("/rooms/{room_code}/members")
-async def get_room_members(
-    room_code: str,
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-):
-    """Lista membrilor unei camere (aceeași pentru toți utilizatorii)."""
-    await asyncio.to_thread(require_auth_user, authorization, token)
-    code = (room_code or "").strip().upper()
-    if not ROOM_CODE_RE.match(code):
-        raise HTTPException(400, "Cod de cameră invalid.")
-    members = await asyncio.to_thread(db_get_room_members, code)
-    return {"room_code": code, "members": members}
-
-
-@app.get("/rooms/{room_code}/avatar")
-async def get_room_avatar(
-    room_code: str,
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-):
-    """Poza camerei (None daca nu are)."""
-    await asyncio.to_thread(require_auth_user, authorization, token)
-    code = (room_code or "").strip().upper()
-    if not ROOM_CODE_RE.match(code):
-        raise HTTPException(400, "Cod de cameră invalid.")
-    avatar = await asyncio.to_thread(db_get_room_avatar, code)
-    owner = await asyncio.to_thread(db_get_room_owner, code)
-    return {"room_code": code, "avatar_b64": avatar, "owner": owner}
-
-
-@app.post("/messages/delete")
-async def delete_message_http(payload: DeleteMessagePayload):
-    """Șterge un mesaj după ID și anunță doar clienții din camera respectivă."""
-    username = await asyncio.to_thread(resolve_token, payload.token)
-    if not username:
-        raise HTTPException(401, "Token invalid sau expirat.")
-    msg_id = (payload.message_id or "").strip()
-    if not msg_id:
-        raise HTTPException(400, "Lipsește message_id.")
-
-    def _delete_db():
-        with closing(db()) as conn, conn:
-            row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
-            if not row:
-                raise HTTPException(404, "Mesajul nu a fost găsit.")
-            if row["sender_lower"] != username.casefold():
-                raise HTTPException(403, "Poți șterge doar propriile mesaje.")
-            now = time.time()
-            conn.execute(
-                """UPDATE messages
-                   SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
-                   WHERE id = ?""",
-                (username, now, msg_id),
-            )
-            return row["room_code"], now
-
-    room_code, now = await asyncio.to_thread(_delete_db)
-    event = {
-        "type": "message_deleted",
-        "message_id": msg_id,
-        "room_code": room_code,
-        "deleted_by": username,
-        "deleted_at": now,
-    }
-    await broadcast_to_room(room_code, event)
-    return {"status": "ok", **event}
-
-
-@app.post("/ping")
-async def send_ping_http(payload: PingPayload):
-    """Trimite un ping într-o cameră sau către un anumit utilizator."""
-    username = await asyncio.to_thread(resolve_token, payload.token)
-    if not username:
-        raise HTTPException(401, "Token invalid sau expirat.")
-    room_code = (payload.room_code or "GLOBAL-0001").strip().upper()
-    if not ROOM_CODE_RE.match(room_code):
-        room_code = "GLOBAL-0001"
-    note = (payload.note or "").strip()[:200]
-    target = (payload.target_username or "").strip() or None
-    now = time.time()
-    time_str = time.strftime("%H:%M", time.localtime(now))
-    prof = await asyncio.to_thread(get_user_profile, username)
-    disp = prof["display_name"] if prof else username
-
-    ping_event = {
-        "type": "ping",
-        "ping_id": uuid.uuid4().hex[:12],
-        "room_code": room_code,
-        "from_user": username,
-        "from_display_name": disp,
-        "target_username": target,
-        "note": note,
-        "time": time_str,
-        "created_at": now,
-    }
-    if target:
-        delivered = await send_to_user(target, ping_event)
-    else:
-        delivered = await broadcast_to_room(room_code, ping_event)
-    return {"status": "ok", "delivered_sockets": delivered, "ping": ping_event}
-
-
-# ---------- WebSocket Realtime ----------
-
-def _resolve_message_for_delete(
-    conn: sqlite3.Connection,
-    clean_id: str,
-    sender_name: str,
-    fallback_room: str,
-    text_hint: str = "",
-    time_hint: str = "",
-):
-    row = conn.execute("SELECT * FROM messages WHERE id = ?", (clean_id,)).fetchone()
-    if row:
-        return row, False
-
-    room_code = (fallback_room or "GLOBAL-0001").strip().upper()
-    clean_hint = (text_hint or "").strip()
-    clean_time = (time_hint or "").strip()
-
-    if clean_hint:
-        if clean_time:
-            candidates = conn.execute(
-                """SELECT * FROM messages
-                   WHERE sender_lower = ? AND deleted = 0 AND text = ? AND time_str = ?
-                   ORDER BY created_at DESC, rowid DESC LIMIT 5""",
-                (sender_name.casefold(), clean_hint, clean_time),
-            ).fetchall()
-        else:
-            candidates = conn.execute(
-                """SELECT * FROM messages
-                   WHERE sender_lower = ? AND deleted = 0 AND text = ?
-                   ORDER BY created_at DESC, rowid DESC LIMIT 5""",
-                (sender_name.casefold(), clean_hint),
-            ).fetchall()
-
-        for cand in candidates:
-            if room_code in ("", "GLOBAL-0001") or cand["room_code"] == room_code:
-                return cand, True
-        if candidates:
-            return candidates[0], True
-
-    return None, False
-
-
-async def _handle_delete_message(
-    websocket: WebSocket,
-    sender_name: str,
-    msg_id: str,
-    fallback_room: str,
-    text_hint: str = "",
-    time_hint: str = "",
-) -> None:
-    clean_id = (msg_id or "").strip()
-    room_code = (fallback_room or "GLOBAL-0001").strip().upper()
-    now = time.time()
-    resolved_id = clean_id or uuid.uuid4().hex[:14]
-
-    def _db_del():
-        with closing(db()) as conn, conn:
-            row, matched_fb = _resolve_message_for_delete(
-                conn=conn,
-                clean_id=clean_id,
-                sender_name=sender_name,
-                fallback_room=room_code,
-                text_hint=text_hint,
-                time_hint=time_hint,
-            )
-            if not row:
-                return False, False, matched_fb, resolved_id, room_code
-            r_id = row["id"]
-            r_code = row["room_code"]
-            if row["sender_lower"] != sender_name.casefold():
-                return True, False, matched_fb, r_id, r_code
-            conn.execute(
-                """UPDATE messages
-                   SET deleted = 1, deleted_by = ?, text = '', attachment_json = NULL, edited_at = ?
-                   WHERE id = ?""",
-                (sender_name, now, r_id),
-            )
-            return True, True, matched_fb, r_id, r_code
-
-    found, authorized, matched_by_fallback, resolved_id, room_code = await asyncio.to_thread(_db_del)
-
-    if not found:
-        if not clean_id and not (text_hint or "").strip():
+                resolved_name = data.get("name") or self.user_name
+                active_token = str(data.get("token") or "")
+                ws = open_ws_verified(WS_URL + "?token=" + quote(active_token), open_timeout=30)
+                self._wait_remaining(start_ts)
+                self.success.emit(resolved_name, ws, active_token)
+                return
+            self._wait_remaining(start_ts)
+            self.failed.emit("Session expired.")
+        except Exception as error:
+            self._wait_remaining(start_ts)
+            self.failed.emit(str(error))
+
+
+class ReceiverThread(QThread):
+    message_received = pyqtSignal(str)
+    connection_lost = pyqtSignal(object)
+
+    def __init__(self, ws):
+        super().__init__()
+        self.ws = ws
+
+    def run(self):
+        try:
+            pre = list(getattr(self.ws, "_prefetched", []) or [])
+            self.ws._prefetched = []
+            for message in pre:
+                self.message_received.emit(message)
+            for message in self.ws:
+                self.message_received.emit(message)
+        except (ConnectionClosed, OSError) as exc:
+            print(f"[ws] conexiune inchisa: {type(exc).__name__}: {exc}", file=sys.stderr)
+        self.connection_lost.emit(self.ws)
+
+
+class ReconnectWorker(QThread):
+    success = pyqtSignal(object, str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, token, user_name="", password=""):
+        super().__init__()
+        self.token = token
+        self.user_name = user_name
+        self.password = password
+
+    def run(self):
+        token = self.token
+        try:
+            ws = open_ws_verified(WS_URL + "?token=" + quote(token), open_timeout=20)
+            self.success.emit(ws, token)
             return
-        event_payload = {
-            "type": "message_deleted",
-            "message_id": resolved_id,
-            "room_code": room_code,
-            "deleted_by": sender_name,
-            "deleted_at": now,
-        }
-        if clean_id:
-            event_payload["requested_id"] = clean_id
-        if (text_hint or "").strip():
-            event_payload["text"] = text_hint.strip()
-        if (time_hint or "").strip():
-            event_payload["time"] = time_hint.strip()
-        await broadcast_to_room(room_code, event_payload)
-        return
-
-    if not authorized:
-        await _send_safe(websocket, {
-            "type": "error",
-            "code": "FORBIDDEN_DELETE",
-            "message": "Poți șterge doar propriile mesaje.",
-        })
-        return
-
-    event_payload = {
-        "type": "message_deleted",
-        "message_id": resolved_id,
-        "room_code": room_code,
-        "deleted_by": sender_name,
-        "deleted_at": now,
-    }
-    if clean_id and clean_id != resolved_id:
-        event_payload["requested_id"] = clean_id
-    if matched_by_fallback and (text_hint or "").strip():
-        event_payload["text"] = text_hint.strip()
-    if (time_hint or "").strip():
-        event_payload["time"] = time_hint.strip()
-
-    await broadcast_to_room(room_code, event_payload)
+        except Exception as exc:
+            code = ws_close_code(exc) if isinstance(exc, ConnectionClosed) else None
+            token_bad = code == 1008
+        if token_bad:
+            # Token expirat/invalid: ne reautentificam cu parola salvata, daca exista.
+            if self.password and self.user_name:
+                try:
+                    data = api_call("POST", "/login", {"name": self.user_name, "password": self.password})
+                    token = str(data.get("token") or "")
+                    ws = open_ws_verified(WS_URL + "?token=" + quote(token), open_timeout=20)
+                    self.success.emit(ws, token)
+                    return
+                except Exception:
+                    pass
+            self.failed.emit("auth")
+            return
+        self.failed.emit("network")
 
 
-async def _handle_ping_event(
-    websocket: WebSocket,
-    sender_name: str,
-    data: Dict[str, Any],
-) -> None:
-    if not await allow_ws_action(sender_name.casefold(), "ping", max_calls=8, window_sec=10.0):
-        await _send_safe(websocket, {
-            "type": "error",
-            "code": "RATE_LIMITED",
-            "message": "Trimiți ping-uri prea des. Încearcă din nou în câteva secunde.",
-        })
-        return
+class RoomMembersWorker(QThread):
+    loaded = pyqtSignal(str, list)
+    failed = pyqtSignal(str, str)
 
-    raw_room = str(data.get("room_code") or "GLOBAL-0001").strip().upper()
-    room_code = raw_room if ROOM_CODE_RE.match(raw_room) else "GLOBAL-0001"
-    target = str(data.get("target_username") or "").strip() or None
-    note = str(data.get("note") or data.get("text") or "").strip()[:200]
-    now = time.time()
-    time_str = str(data.get("time") or time.strftime("%H:%M", time.localtime(now)))[:8]
+    def __init__(self, room_code):
+        super().__init__()
+        self.room_code = room_code
 
-    prof = await asyncio.to_thread(get_user_profile, sender_name)
-    disp = str(data.get("display_name") or "").strip()[:MAX_DISPLAY_NAME] or (
-        prof["display_name"] if prof else sender_name
-    )
-
-    ping_payload = {
-        "type": "ping",
-        "ping_id": uuid.uuid4().hex[:12],
-        "room_code": room_code,
-        "from_user": sender_name,
-        "from_display_name": disp,
-        "target_username": target,
-        "note": note,
-        "time": time_str,
-        "created_at": now,
-    }
-
-    if target:
-        await send_to_user(target, ping_payload)
-        await _send_safe(websocket, ping_payload)
-    else:
-        await broadcast_to_room(room_code, ping_payload)
-
-
-async def _handle_profile_sync_ws(
-    websocket: WebSocket,
-    sender_name: str,
-    data: Dict[str, Any],
-) -> None:
-    """Permite actualizarea profilului direct prin WebSocket și anunță clienții."""
-    if not await allow_ws_action(sender_name.casefold(), "profile", max_calls=6, window_sec=15.0):
-        await _send_safe(websocket, {
-            "type": "error",
-            "code": "RATE_LIMITED",
-            "message": "Prea multe actualizări de profil într-un interval scurt.",
-        })
-        return
-
-    def _update_db():
-        current = get_user_profile(sender_name)
-        if not current:
-            return None
-
-        disp = current["display_name"]
-        if isinstance(data.get("display_name"), str) and data["display_name"].strip():
-            disp = data["display_name"].strip()[:MAX_DISPLAY_NAME]
-
-        status_note = (
-            data["status_note"].strip()[:MAX_STATUS_NOTE]
-            if isinstance(data.get("status_note"), str)
-            else current["status_note"]
-        )
-        bio = (
-            data["bio"].strip()[:MAX_BIO]
-            if isinstance(data.get("bio"), str)
-            else current["bio"]
-        )
-        avatar_color = sanitize_hex_color(data.get("avatar_color"), current["avatar_color"])
-
-        if data.get("clear_avatar"):
-            avatar_b64 = None
-        elif "avatar_b64" in data and data.get("avatar_b64") is not None:
-            san_av = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
-            avatar_b64 = san_av if san_av else current["avatar_b64"]
-        else:
-            avatar_b64 = current["avatar_b64"]
-
-        banner_color = sanitize_hex_color(data.get("banner_color"), current["banner_color"])
-        if data.get("clear_banner"):
-            banner_b64 = None
-            banner_kind = "color"
-        elif "banner_b64" in data and data.get("banner_b64") is not None:
-            san_ban = sanitize_media_b64(data.get("banner_b64"), MAX_BANNER_B64)
-            banner_b64 = san_ban if san_ban else current["banner_b64"]
-            requested_kind = data.get("banner_kind")
-            if banner_b64 and requested_kind in ("image", "gif"):
-                banner_kind = requested_kind
-            elif banner_b64:
-                banner_kind = "image"
-            else:
-                banner_kind = "color"
-        else:
-            banner_b64 = current["banner_b64"]
-            banner_kind = (
-                data["banner_kind"]
-                if data.get("banner_kind") in ("color", "image", "gif")
-                else current["banner_kind"]
-            )
-
-        grad_mode = (
-            data["gradient_mode"]
-            if data.get("gradient_mode") in ALLOWED_GRADIENT_MODES
-            else current["gradient"]["mode"]
-        )
-        grad_effect = (
-            data["gradient_effect"]
-            if data.get("gradient_effect") in ALLOWED_GRADIENT_EFFECTS
-            else current["gradient"]["effect"]
-        )
-        grad_colors = (
-            sanitize_gradient_colors(data.get("gradient_colors"))
-            if "gradient_colors" in data
-            else current["gradient"]["colors"]
-        )
-
-        now = time.time()
-        with closing(db()) as conn, conn:
-            conn.execute(
-                """UPDATE users SET
-                    display_name = ?,
-                    status_note = ?,
-                    bio = ?,
-                    avatar_color = ?,
-                    avatar_b64 = ?,
-                    banner_color = ?,
-                    banner_kind = ?,
-                    banner_b64 = ?,
-                    gradient_mode = ?,
-                    gradient_effect = ?,
-                    gradient_colors_json = ?,
-                    updated_at = ?
-                WHERE name_lower = ?""",
-                (
-                    disp,
-                    status_note,
-                    bio,
-                    avatar_color,
-                    avatar_b64,
-                    banner_color,
-                    banner_kind,
-                    banner_b64,
-                    grad_mode,
-                    grad_effect,
-                    json.dumps(grad_colors),
-                    now,
-                    sender_name.casefold(),
-                ),
-            )
-        return get_user_profile(sender_name)
-
-    updated = await asyncio.to_thread(_update_db)
-    if not updated:
-        return
-    await broadcast_all(_build_profile_event(sender_name, updated))
-    await _send_safe(websocket, {"type": "profile_saved", "profile": updated})
-
-
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, token: str = ""):
-    # Acceptăm atât handshake prin primul mesaj {"type": "auth", "token": ...}, cât și fallback ?token=
-    await websocket.accept()
-    resolved_user: Optional[str] = None
-    initial_rooms: Set[str] = {"GLOBAL-0001"}
-
-    if token and token.strip():
-        resolved_user = await asyncio.to_thread(resolve_token, token.strip())
-    else:
+    def run(self):
         try:
-            first_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
-            first_data = json.loads(first_raw)
-            if isinstance(first_data, dict) and first_data.get("type") == "auth":
-                auth_tok = str(first_data.get("token") or "").strip()
-                resolved_user = await asyncio.to_thread(resolve_token, auth_tok)
-                raw_rooms = first_data.get("rooms")
-                if isinstance(raw_rooms, list):
-                    for rc in raw_rooms[:50]:
-                        if isinstance(rc, str) and ROOM_CODE_RE.match(rc.strip().upper()):
-                            initial_rooms.add(rc.strip().upper())
+            data = api_call("GET", f"/rooms/{quote(self.room_code)}/members")
+            members = data.get("members") if isinstance(data, dict) else None
+            if isinstance(members, list):
+                self.loaded.emit(self.room_code, [str(m) for m in members if isinstance(m, str)])
+            else:
+                self.failed.emit(self.room_code, "raspuns invalid")
+        except Exception as exc:
+            self.failed.emit(self.room_code, str(exc))
+
+
+class RoomHistoryWorker(QThread):
+    loaded = pyqtSignal(str, list)
+
+    def __init__(self, room_code, limit=300):
+        super().__init__()
+        self.room_code = room_code
+        self.limit = limit
+
+    def run(self):
+        try:
+            data = api_call(
+                "GET",
+                f"/messages/{quote(self.room_code)}?limit={self.limit}&include_deleted=true",
+            )
+            msgs = data.get("messages") if isinstance(data, dict) else []
+            if isinstance(msgs, list):
+                self.loaded.emit(self.room_code, msgs)
         except Exception:
-            resolved_user = None
+            pass
 
-    if resolved_user is None:
-        await websocket.close(code=1008)
-        return
 
-    name = resolved_user
-    session_id = uuid.uuid4().hex[:12]
-    user_lower = name.casefold()
-    async with state_lock:
-        clients[websocket] = {
-            "name": name,
-            "session_id": session_id,
-            "rooms": initial_rooms,
-            "connected_at": time.time(),
+class RoomAvatarWorker(QThread):
+    loaded = pyqtSignal(str, object, object)
+
+    def __init__(self, room_code):
+        super().__init__()
+        self.room_code = room_code
+
+    def run(self):
+        try:
+            data = api_call("GET", f"/rooms/{quote(self.room_code)}/avatar")
+            av = data.get("avatar_b64") if isinstance(data, dict) else None
+            owner = data.get("owner") if isinstance(data, dict) else None
+            self.loaded.emit(
+                self.room_code,
+                av if isinstance(av, str) and av.strip() else None,
+                owner if isinstance(owner, str) and owner.strip() else None,
+            )
+        except Exception:
+            pass
+
+
+# ---------- UI Helpers & Styling ----------
+
+def _parse_msg_timestamp(entry, fallback_idx=0):
+    if isinstance(entry, dict):
+        ca = entry.get("created_at")
+        if isinstance(ca, (int, float)) and ca > 0:
+            return float(ca)
+        t_str = str(entry.get("time") or "").strip()
+        if ":" in t_str:
+            parts = t_str.split(":")
+            try:
+                hh = int(parts[0])
+                mm = int(parts[1][:2])
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    now_dt = datetime.now()
+                    dt = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                    return dt.timestamp()
+            except ValueError:
+                pass
+    return float(fallback_idx)
+
+
+def default_color_for(name):
+    return AVATAR_COLORS[sum(ord(c) for c in name) % len(AVATAR_COLORS)]
+
+
+def make_dark_palette():
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor(BG_BASE))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.Base, QColor(BG_CARD))
+    palette.setColor(QPalette.ColorRole.Text, QColor(TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.Button, QColor(BG_ELEVATED))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor(TEXT_PRIMARY))
+    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(TEXT_MUTED))
+    return palette
+
+
+def make_label(text, color=TEXT_PRIMARY, weight=400, size=13, spacing=0):
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    ls = f"letter-spacing: {spacing}px;" if spacing else ""
+    label.setStyleSheet(
+        f"color: {color}; background: transparent; border: none;"
+        f" padding: 0px; margin: 0px; font-weight: {weight}; font-size: {size}px; {ls}"
+    )
+    return label
+
+
+def make_avatar(name, size=36, custom_color=None, avatar_b64=None):
+    avatar = QLabel()
+    avatar.setFixedSize(size, size)
+    avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    radius = size // 2
+
+    circ_pm = b64_to_circular_pixmap(avatar_b64, size)
+    if circ_pm is not None:
+        avatar.setPixmap(circ_pm)
+        avatar.setStyleSheet(
+            f"background-color: transparent; border: 1px solid {BORDER_STRONG}; border-radius: {radius}px;"
+        )
+        return avatar
+
+    color = custom_color if custom_color else default_color_for(name)
+    font_size = max(11, int(size * 0.42))
+    avatar.setText(name[:1].upper() if name else "?")
+    avatar.setStyleSheet(
+        f"background-color: {color}; color: #ffffff;"
+        f" border: none; border-radius: {radius}px; font-weight: 700; font-size: {font_size}px;"
+    )
+    return avatar
+
+
+def make_badge(text, bg_color=BG_ELEVATED, text_color=TEXT_SECONDARY, border_color=BORDER_STRONG):
+    badge = QLabel(text)
+    badge.setTextFormat(Qt.TextFormat.PlainText)
+    badge.setStyleSheet(
+        f"background-color: {bg_color}; color: {text_color};"
+        f" border: 1px solid {border_color}; border-radius: 5px;"
+        f" padding: 2px 8px; font-size: 11px; font-weight: 600;"
+    )
+    return badge
+
+
+def make_card():
+    card = QFrame()
+    card.setObjectName("surfaceCard")
+    shadow = QGraphicsDropShadowEffect(card)
+    shadow.setBlurRadius(24)
+    shadow.setXOffset(0)
+    shadow.setYOffset(6)
+    shadow.setColor(QColor(0, 0, 0, 85))
+    card.setGraphicsEffect(shadow)
+    return card
+
+
+def fade_in_widget(widget, duration=320):
+    """Aparitie lina (fade-in). Efectul se scoate la final ca sa nu incetineasca interfata."""
+    try:
+        effect = QGraphicsOpacityEffect(widget)
+        effect.setOpacity(0.0)
+        widget.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", widget)
+        anim.setDuration(duration)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _done():
+            try:
+                widget.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+
+        anim.finished.connect(_done)
+        widget._fade_anim = anim
+        anim.start()
+    except RuntimeError:
+        pass
+
+
+class GlowBackground(QWidget):
+    """Fundal cu gradient si lumini difuze care se misca lent (pagina de start, splash)."""
+
+    def __init__(self):
+        super().__init__()
+        self._glow_phase = 0.0
+        self._glow_timer = QTimer(self)
+        self._glow_timer.setInterval(50)
+        self._glow_timer.timeout.connect(self._tick_glow)
+
+    def showEvent(self, event):
+        self._glow_timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._glow_timer.stop()
+        super().hideEvent(event)
+
+    def _tick_glow(self):
+        self._glow_phase = (self._glow_phase + 0.012) % (2 * math.pi)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        base = QLinearGradient(0, 0, 0, h)
+        base.setColorAt(0.0, QColor("#0c0f17"))
+        base.setColorAt(1.0, QColor(BG_BASE))
+        painter.fillRect(self.rect(), base)
+        ph = self._glow_phase
+        glows = (
+            ("#5e6ad2", 0.26, 0.22 + 0.06 * math.sin(ph), 0.16 + 0.05 * math.cos(ph), 0.60),
+            ("#0ea5e9", 0.15, 0.84 + 0.05 * math.cos(ph * 1.3), 0.28 + 0.06 * math.sin(ph * 0.8), 0.48),
+            ("#a855f7", 0.16, 0.55 + 0.08 * math.sin(ph * 0.7 + 1.0), 0.98 + 0.04 * math.cos(ph), 0.55),
+        )
+        for color, alpha, fx, fy, rad in glows:
+            grad = QRadialGradient(w * fx, h * fy, max(w, h) * rad)
+            c0 = QColor(color)
+            c0.setAlphaF(alpha)
+            c1 = QColor(color)
+            c1.setAlpha(0)
+            grad.setColorAt(0.0, c0)
+            grad.setColorAt(1.0, c1)
+            painter.fillRect(self.rect(), grad)
+        painter.end()
+
+
+class Spinner(QWidget):
+    """Indicator de incarcare circular."""
+
+    def __init__(self, size=46, color=ACCENT_HOVER):
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._color = QColor(color)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, event):
+        self._timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        self._angle = (self._angle + 7) % 360
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
+        track = QPen(QColor(BORDER_STRONG), 3)
+        painter.setPen(track)
+        painter.drawEllipse(rect)
+        arc = QPen(self._color, 3)
+        arc.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc)
+        painter.drawArc(rect, int(-self._angle * 16), 110 * 16)
+        painter.end()
+
+
+GLOBAL_STYLESHEET = f"""
+QWidget {{
+    font-family: 'Segoe UI', 'Inter', -apple-system, sans-serif;
+    color: {TEXT_PRIMARY};
+}}
+QFrame#surfaceCard {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 14px;
+}}
+QFrame#surfaceCard:hover {{
+    border: 1px solid {BORDER_STRONG};
+}}
+QToolTip {{
+    background-color: {BG_ELEVATED};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+}}
+QDialog, QMessageBox, QInputDialog {{
+    background-color: {BG_SURFACE};
+}}
+QCheckBox {{
+    spacing: 8px;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {BORDER_STRONG};
+    background-color: {BG_BASE};
+}}
+QCheckBox::indicator:hover {{
+    border: 1px solid {ACCENT};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT};
+    border: 1px solid {ACCENT_HOVER};
+}}
+QFrame#subCard {{
+    background-color: {BG_BASE};
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 10px;
+}}
+QFrame#mediaBubble {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 12px;
+}}
+QFrame#pickerPanel {{
+    background-color: {BG_SURFACE};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 12px;
+}}
+QMenu {{
+    background-color: {BG_SURFACE};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 7px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QMenu::item:selected {{
+    background-color: {ACCENT_SUBTLE};
+    color: {TEXT_PRIMARY};
+}}
+QMenu::separator {{
+    height: 1px;
+    background: {BORDER_SUBTLE};
+    margin: 4px 8px;
+}}
+QLabel {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
+}}
+QLineEdit {{
+    background-color: {BG_BASE};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 13px;
+    selection-background-color: {ACCENT};
+}}
+QLineEdit:hover {{
+    border: 1px solid #44506b;
+}}
+QLineEdit:focus {{
+    border: 1px solid {ACCENT};
+    background-color: #0e1117;
+}}
+QLineEdit:disabled {{
+    background-color: {BG_SURFACE};
+    color: {TEXT_MUTED};
+}}
+QPushButton#primaryBtn {{
+    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #6d79e8, stop:1 #5560cc);
+    color: #ffffff;
+    border: 1px solid #7480ea;
+    border-radius: 10px;
+    padding: 10px 18px;
+    font-weight: 600;
+    font-size: 13px;
+}}
+QPushButton#primaryBtn:hover {{
+    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #7e89f2, stop:1 #6571dc);
+}}
+QPushButton#primaryBtn:pressed {{
+    background-color: #4a55bd;
+}}
+QPushButton#primaryBtn:disabled {{
+    background-color: {BG_ELEVATED};
+    border: 1px solid {BORDER_SUBTLE};
+    color: {TEXT_MUTED};
+}}
+QPushButton#secondaryBtn {{
+    background-color: {BG_ELEVATED};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-weight: 600;
+    font-size: 13px;
+}}
+QPushButton#secondaryBtn:hover {{
+    background-color: {BG_HOVER};
+    border: 1px solid #44506b;
+}}
+QPushButton#secondaryBtn:pressed {{
+    background-color: {BG_ELEVATED};
+}}
+QPushButton#ghostBtn {{
+    background-color: transparent;
+    color: {TEXT_SECONDARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 10px;
+    padding: 9px 16px;
+    font-weight: 600;
+    font-size: 13px;
+}}
+QPushButton#ghostBtn:hover {{
+    background-color: {BG_ELEVATED};
+    color: {TEXT_PRIMARY};
+}}
+QPushButton#iconActionBtn {{
+    background-color: {BG_ELEVATED};
+    color: {TEXT_SECONDARY};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 8px;
+}}
+QPushButton#iconActionBtn:hover {{
+    background-color: {BG_HOVER};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {ACCENT};
+}}
+QPushButton#iconActionBtn:checked {{
+    background-color: {ACCENT_SUBTLE};
+    color: {ACCENT_HOVER};
+    border: 1px solid {ACCENT};
+}}
+QPushButton#dangerBtn {{
+    background-color: transparent;
+    color: {DANGER};
+    border: 1px solid rgba(229, 72, 77, 0.45);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-weight: 600;
+    font-size: 12px;
+}}
+QPushButton#dangerBtn:hover {{
+    background-color: {DANGER};
+    border: 1px solid {DANGER};
+    color: #ffffff;
+}}
+QPushButton#successBtn {{
+    background-color: {SUCCESS};
+    color: #ffffff;
+    border: none;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-weight: 600;
+    font-size: 12px;
+}}
+QPushButton#successBtn:hover {{
+    background-color: #34b34b;
+}}
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 7px;
+    margin: 4px 2px 4px 0px;
+}}
+QScrollBar::handle:vertical {{
+    background: {BORDER_STRONG};
+    border-radius: 3px;
+    min-height: 28px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {TEXT_MUTED};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 7px;
+    margin: 0px 4px 2px 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {BORDER_STRONG};
+    border-radius: 3px;
+    min-width: 28px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {TEXT_MUTED};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+}}
+QFrame#composer {{
+    background-color: {BG_CARD};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 30px;
+}}
+QLineEdit#composerInput {{
+    background: transparent;
+    border: none;
+    padding: 6px 8px;
+    font-size: 15px;
+}}
+QLineEdit#composerInput:hover, QLineEdit#composerInput:focus {{
+    background: transparent;
+    border: none;
+}}
+QPushButton#composerIcon {{
+    background-color: {BG_ELEVATED};
+    color: {ACCENT_HOVER};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 14px;
+}}
+QPushButton#composerIcon:hover {{
+    background-color: {BG_HOVER};
+    color: #ffffff;
+    border: 1px solid {ACCENT};
+}}
+QPushButton#sendBtn {{
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7e89f2, stop:1 #5560cc);
+    border: none;
+    border-radius: 22px;
+}}
+QPushButton#sendBtn:hover {{
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #909afa, stop:1 #6571dc);
+}}
+QPushButton#sendBtn:disabled {{
+    background-color: {BG_ELEVATED};
+}}
+"""
+
+
+# ---------- Authentication Modal Dialog ----------
+
+class AuthDialog(QDialog):
+    authenticated = pyqtSignal(str, object, str, str)
+
+    def __init__(self, initial_mode="login", saved_name="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("MultiChat — Account Access")
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setModal(True)
+        self.setFixedWidth(420)
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {BG_SURFACE}; border: 1px solid {BORDER_STRONG}; }}"
+        )
+
+        self.mode = initial_mode
+        self.busy = False
+        self.name_free = None
+        self._last_checked = ""
+        self._threads = set()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(32, 30, 32, 30)
+        layout.setSpacing(14)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(make_vector_icon("logo", size=26).pixmap(26, 26))
+        brand_row.addWidget(logo_lbl)
+        brand_row.addWidget(make_label("MultiChat", TEXT_PRIMARY, weight=700, size=15))
+        brand_row.addStretch()
+        layout.addLayout(brand_row)
+
+        self.title_lbl = make_label("Welcome back", TEXT_PRIMARY, weight=700, size=21)
+        self.subtitle_lbl = make_label(
+            "Enter your credentials to access your rooms and contacts.",
+            TEXT_SECONDARY,
+            size=13,
+        )
+        self.subtitle_lbl.setWordWrap(True)
+        layout.addWidget(self.title_lbl)
+        self.subtitle_lbl.hide()
+
+        seg_frame = QFrame()
+        seg_frame.setStyleSheet(
+            f"QFrame {{ background-color: {BG_BASE}; border: 1px solid {BORDER_SUBTLE}; border-radius: 9px; padding: 3px; }}"
+        )
+        tab_row = QHBoxLayout(seg_frame)
+        tab_row.setContentsMargins(3, 3, 3, 3)
+        tab_row.setSpacing(4)
+
+        self.login_tab = QPushButton("Log In")
+        self.register_tab = QPushButton("Create Account")
+        for btn in (self.login_tab, self.register_tab):
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {TEXT_SECONDARY}; border: none;"
+                f" border-radius: 6px; padding: 7px 12px; font-weight: 600; font-size: 13px; }}"
+                f"QPushButton:hover {{ color: {TEXT_PRIMARY}; }}"
+                f"QPushButton:checked {{ background: {BG_ELEVATED}; color: {TEXT_PRIMARY}; }}"
+            )
+            tab_row.addWidget(btn)
+
+        self.login_tab.clicked.connect(lambda: self.set_mode("login"))
+        self.register_tab.clicked.connect(lambda: self.set_mode("register"))
+        layout.addWidget(seg_frame)
+
+        layout.addWidget(make_label("USERNAME", TEXT_SECONDARY, weight=600, size=11, spacing=0.6))
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. alex_dev")
+        self.name_input.setText(saved_name)
+        self.name_input.textChanged.connect(self.on_name_edited)
+        self.name_input.editingFinished.connect(self.check_name)
+        self.name_input.returnPressed.connect(self.submit)
+        layout.addWidget(self.name_input)
+
+        self.name_hint = make_label("", TEXT_MUTED, size=12)
+        self.name_hint.setWordWrap(True)
+        layout.addWidget(self.name_hint)
+
+        layout.addWidget(make_label("PASSWORD", TEXT_SECONDARY, weight=600, size=11, spacing=0.6))
+        self.password_input = QLineEdit()
+        self.password_input.setPlaceholderText("Enter password")
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.returnPressed.connect(self.submit)
+        layout.addWidget(self.password_input)
+
+        self.confirm_label = make_label("CONFIRM PASSWORD", TEXT_SECONDARY, weight=600, size=11, spacing=0.6)
+        self.confirm_input = QLineEdit()
+        self.confirm_input.setPlaceholderText("Re-enter password")
+        self.confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_input.returnPressed.connect(self.submit)
+        layout.addWidget(self.confirm_label)
+        layout.addWidget(self.confirm_input)
+
+        self.show_pw = QCheckBox("Show password")
+        self.show_pw.setStyleSheet(f"QCheckBox {{ color: {TEXT_SECONDARY}; font-size: 12px; }}")
+        self.show_pw.toggled.connect(self.toggle_password)
+        layout.addWidget(self.show_pw)
+
+        self.status_msg = make_label("", DANGER, size=12)
+        self.status_msg.setWordWrap(True)
+        layout.addWidget(self.status_msg)
+
+        self.submit_btn = QPushButton("Log In")
+        self.submit_btn.setObjectName("primaryBtn")
+        self.submit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.submit_btn.clicked.connect(self.submit)
+        layout.addWidget(self.submit_btn)
+
+        self.set_mode(initial_mode)
+        (self.password_input if saved_name else self.name_input).setFocus()
+        QTimer.singleShot(0, lambda: fade_in_widget(self, 260))
+
+    def set_mode(self, mode):
+        self.mode = mode
+        is_reg = mode == "register"
+        self.login_tab.setChecked(not is_reg)
+        self.register_tab.setChecked(is_reg)
+        self.confirm_label.setVisible(is_reg)
+        self.confirm_input.setVisible(is_reg)
+        self.confirm_input.clear()
+        self.title_lbl.setText("Create account" if is_reg else "Welcome back")
+        self.subtitle_lbl.setText(
+            "Choose a username and password to get started."
+            if is_reg else "Enter your credentials to access your rooms and contacts."
+        )
+        self.password_input.setPlaceholderText(
+            f"Minimum {MIN_PASSWORD} characters" if is_reg else "Enter password"
+        )
+        self.submit_btn.setText("Create Account" if is_reg else "Log In")
+        self.status_msg.setText("")
+        self.name_hint.setText("")
+        self._last_checked = ""
+        self.name_free = None
+        if is_reg:
+            self.check_name()
+
+    def toggle_password(self, visible):
+        mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        self.password_input.setEchoMode(mode)
+        self.confirm_input.setEchoMode(mode)
+
+    def set_busy(self, busy, text=""):
+        self.busy = busy
+        for w in (self.name_input, self.password_input, self.confirm_input,
+                  self.submit_btn, self.login_tab, self.register_tab):
+            w.setEnabled(not busy)
+        if busy:
+            self.status_msg.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+            self.status_msg.setText(text)
+
+    def show_error(self, text):
+        self.status_msg.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+        self.status_msg.setText(text)
+
+    def start_thread(self, worker):
+        self._threads.add(worker)
+        worker.finished.connect(lambda w=worker: self._threads.discard(w))
+        worker.start()
+
+    def on_name_edited(self):
+        self.name_free = None
+        self._last_checked = ""
+        self.name_hint.setText("")
+
+    def check_name(self):
+        if self.mode != "register" or self.busy:
+            return
+        name = self.name_input.text().strip()
+        if not name or name == self._last_checked:
+            return
+        if not NAME_RE.match(name):
+            self.name_free = False
+            self.name_hint.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.name_hint.setText(NAME_RULES)
+            return
+        self._last_checked = name
+        self.name_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        self.name_hint.setText("Checking username availability...")
+        worker = CheckWorker(name)
+        worker.result.connect(self.on_name_checked)
+        self.start_thread(worker)
+
+    def on_name_checked(self, name, taken):
+        if name != self.name_input.text().strip():
+            return
+        if taken is None:
+            self.name_free = None
+            self.name_hint.setText("")
+        elif taken:
+            self.name_free = False
+            self.name_hint.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.name_hint.setText("This username is already taken.")
+        else:
+            self.name_free = True
+            self.name_hint.setStyleSheet(f"color: {SUCCESS}; font-size: 12px;")
+            self.name_hint.setText("Username is available.")
+
+    def submit(self):
+        if self.busy:
+            return
+        name = self.name_input.text().strip()
+        password = self.password_input.text()
+        if not name:
+            self.show_error("Please enter your username.")
+            return
+        if self.mode == "register":
+            if not NAME_RE.match(name):
+                self.show_error(NAME_RULES)
+                return
+            if self.name_free is False:
+                self.show_error("This username is already taken.")
+                return
+            if len(password) < MIN_PASSWORD:
+                self.show_error(f"Password must contain at least {MIN_PASSWORD} characters.")
+                return
+            if password != self.confirm_input.text():
+                self.show_error("The passwords entered do not match.")
+                return
+        elif not password:
+            self.show_error("Please enter your password.")
+            return
+
+        self.set_busy(True, "Connecting... the first start can take a minute.")
+        worker = AuthWorker(self.mode, name, password)
+        worker.success.connect(self.on_success)
+        worker.failed.connect(self.on_failed)
+        self.start_thread(worker)
+
+    def on_success(self, name, ws, token):
+        pw = self.password_input.text()
+        self.set_busy(False)
+        self.authenticated.emit(name, ws, token, pw)
+        self.accept()
+
+    def on_failed(self, text):
+        self.set_busy(False)
+        self.show_error(text)
+
+
+# ---------- Landing Page (Main Menu Before Login) ----------
+
+class LandingPage(GlowBackground):
+    open_auth = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        navbar = QFrame()
+        navbar.setObjectName("landingNav")
+        navbar.setFixedHeight(72)
+        navbar.setStyleSheet("QFrame#landingNav { background: transparent; border: none; }")
+        nav_layout = QHBoxLayout(navbar)
+        nav_layout.setContentsMargins(40, 0, 40, 0)
+
+        logo_icon = QLabel()
+        logo_icon.setPixmap(make_vector_icon("logo", size=28).pixmap(28, 28))
+        brand = make_label("MultiChat", TEXT_PRIMARY, weight=800, size=18)
+
+        nav_layout.addWidget(logo_icon)
+        nav_layout.addSpacing(10)
+        nav_layout.addWidget(brand)
+        nav_layout.addStretch()
+
+        login_btn = QPushButton("Log In")
+        login_btn.setObjectName("ghostBtn")
+        login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        login_btn.clicked.connect(lambda: self.open_auth.emit("login"))
+
+        register_btn = QPushButton("Create Account")
+        register_btn.setObjectName("primaryBtn")
+        register_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        register_btn.clicked.connect(lambda: self.open_auth.emit("register"))
+
+        nav_layout.addWidget(login_btn)
+        nav_layout.addSpacing(10)
+        nav_layout.addWidget(register_btn)
+        layout.addWidget(navbar)
+
+        hero = QWidget()
+        hero_layout = QVBoxLayout(hero)
+        hero_layout.setContentsMargins(56, 20, 56, 56)
+        hero_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hero_layout.setSpacing(18)
+
+        headline = QLabel()
+        headline.setTextFormat(Qt.TextFormat.RichText)
+        headline.setText(
+            f'<span style="color:{TEXT_PRIMARY};">Structured conversations.</span><br>'
+            f'<span style="color:#8b95ff;">Permanent room codes.</span>'
+        )
+        headline.setStyleSheet(
+            "background: transparent; border: none; font-size: 44px; font-weight: 800;"
+        )
+        headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        cta_row = QHBoxLayout()
+        cta_row.setSpacing(12)
+        cta_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        start_btn = QPushButton("Get Started")
+        start_btn.setObjectName("primaryBtn")
+        start_btn.setMinimumHeight(46)
+        start_btn.setMinimumWidth(160)
+        start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        start_btn.clicked.connect(lambda: self.open_auth.emit("register"))
+
+        signin_btn = QPushButton("Sign In")
+        signin_btn.setObjectName("secondaryBtn")
+        signin_btn.setMinimumHeight(46)
+        signin_btn.setMinimumWidth(120)
+        signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        signin_btn.clicked.connect(lambda: self.open_auth.emit("login"))
+
+        cta_row.addWidget(start_btn)
+        cta_row.addWidget(signin_btn)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(18)
+        cards_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        features = [
+            ("key", "Room codes", "Share one code, join anytime."),
+            ("users", "Friends", "Add people by username."),
+            ("hash", "Local history", "Saved on your device."),
+        ]
+        for icon_name, title, desc in features:
+            card = make_card()
+            card.setFixedWidth(236)
+
+            c_layout = QVBoxLayout(card)
+            c_layout.setContentsMargins(22, 22, 22, 22)
+            c_layout.setSpacing(8)
+
+            icon_box = QLabel()
+            icon_box.setFixedSize(40, 40)
+            icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_box.setPixmap(make_vector_icon(icon_name, ACCENT_HOVER, 19).pixmap(19, 19))
+            icon_box.setStyleSheet(
+                f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.28); border-radius: 11px;"
+            )
+
+            t_lbl = make_label(title, TEXT_PRIMARY, weight=700, size=15)
+            d_lbl = make_label(desc, TEXT_SECONDARY, size=13)
+            d_lbl.setWordWrap(True)
+
+            c_layout.addWidget(icon_box)
+            c_layout.addSpacing(4)
+            c_layout.addWidget(t_lbl)
+            c_layout.addWidget(d_lbl)
+            cards_row.addWidget(card)
+
+        hero_layout.addStretch()
+        hero_layout.addWidget(headline)
+        hero_layout.addSpacing(10)
+        hero_layout.addLayout(cta_row)
+        hero_layout.addSpacing(44)
+        hero_layout.addLayout(cards_row)
+        hero_layout.addStretch()
+
+        layout.addWidget(hero)
+
+
+# ---------- Banner, Gradient & Inline Profile Popover ----------
+
+GRADIENT_MODES = ["none", "static", "animated"]
+GRADIENT_EFFECTS = ["smooth", "pulse", "wave", "aurora"]
+DEFAULT_GRADIENT_COLORS = ["#5e6ad2", "#0ea5e9", "#a855f7"]
+DEFAULT_BANNER_COLOR = "#1f2430"
+MAX_BANNER_B64 = 14_000_000  # ~10 MB GIF in base64
+
+
+def normalize_gradient_cfg(raw_grad):
+    if not isinstance(raw_grad, dict):
+        return {
+            "mode": "none",
+            "effect": "smooth",
+            "colors": list(DEFAULT_GRADIENT_COLORS),
+        }
+    mode = raw_grad.get("mode") if raw_grad.get("mode") in GRADIENT_MODES else "none"
+    effect = raw_grad.get("effect") if raw_grad.get("effect") in GRADIENT_EFFECTS else "smooth"
+    raw_colors = raw_grad.get("colors")
+    colors = []
+    if isinstance(raw_colors, list):
+        for c in raw_colors[:6]:
+            if isinstance(c, str) and re.match(r"^#[0-9a-fA-F]{6}$", c.strip()):
+                colors.append(c.strip().lower())
+    if len(colors) < 2:
+        colors = list(DEFAULT_GRADIENT_COLORS)
+    return {"mode": mode, "effect": effect, "colors": colors}
+
+
+def prepare_banner_media(file_path, target_w=680, target_h=204):
+    path_obj = Path(file_path)
+    if not path_obj.exists() or not path_obj.is_file():
+        return None, None, "File not found."
+    ext = path_obj.suffix.lower()
+    try:
+        raw = path_obj.read_bytes()
+    except OSError:
+        return None, None, "Unable to read banner file."
+
+    if ext == ".gif":
+        b64_str = base64.b64encode(raw).decode("ascii")
+        if len(b64_str) > MAX_BANNER_B64:
+            return None, None, "GIF banner is too large (max 10 MB)."
+        probe = QImage()
+        if not probe.loadFromData(raw):
+            return None, None, "Invalid GIF banner."
+        return "gif", b64_str, None
+
+    img = QImage(file_path)
+    if img.isNull():
+        return None, None, "Unsupported or corrupted banner image."
+    scaled = img.scaled(
+        target_w,
+        target_h,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    x = max(0, (scaled.width() - target_w) // 2)
+    y = max(0, (scaled.height() - target_h) // 2)
+    img = scaled.copy(x, y, min(target_w, scaled.width()), min(target_h, scaled.height()))
+
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    img.save(buf, "PNG")
+    buf.close()
+    b64_str = base64.b64encode(bytes(ba)).decode("ascii")
+    if len(b64_str) > MAX_BANNER_B64:
+        return None, None, "Processed banner image is too large."
+    return "image", b64_str, None
+
+
+def _shift_hex_color(hex_str, shift_amount):
+    c = QColor(hex_str if re.match(r"^#[0-9a-fA-F]{6}$", hex_str or "") else "#5e6ad2")
+    r = max(0, min(255, c.red() + shift_amount))
+    g = max(0, min(255, c.green() + shift_amount))
+    b = max(0, min(255, c.blue() + shift_amount))
+    return QColor(r, g, b)
+
+
+def _make_rounded_rect_mask(w, h, r):
+    if w <= 0 or h <= 0:
+        return QRegion()
+    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+    img = QImage(w, h, QImage.Format.Format_Mono)
+    img.fill(Qt.GlobalColor.color0)
+    p = QPainter(img)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(Qt.GlobalColor.color1)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0.0, 0.0, float(w), float(h)), r, r)
+    p.drawPath(path)
+    p.end()
+    return QRegion(QBitmap.fromImage(img))
+
+
+def _cover_pixmap_from_b64(b64_str, target_w, target_h):
+    if not b64_str or target_w <= 0 or target_h <= 0:
+        return None
+    clean_b64 = _strip_b64_prefix(b64_str)
+    try:
+        raw = base64.b64decode(clean_b64, validate=False)
+    except Exception:
+        return None
+    img = QImage()
+    if not img.loadFromData(raw):
+        return None
+    raw_pm = QPixmap.fromImage(img)
+    if raw_pm.isNull():
+        return None
+    scaled = raw_pm.scaled(
+        target_w,
+        target_h,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    if scaled.width() > target_w or scaled.height() > target_h:
+        x = max(0, (scaled.width() - target_w) // 2)
+        y = max(0, (scaled.height() - target_h) // 2)
+        scaled = scaled.copy(x, y, min(target_w, scaled.width()), min(target_h, scaled.height()))
+    return scaled
+
+
+class UnifiedProfileCardFrame(QFrame):
+    """Un singur card continuu (banner sus + corp profil jos) cu margine/glow gradient unitara pe tot conturul cardului."""
+
+    def __init__(
+        self,
+        banner_height=104,
+        banner_color=DEFAULT_BANNER_COLOR,
+        banner_kind="color",
+        banner_b64=None,
+        accent_color=ACCENT,
+        gradient_cfg=None,
+        radius=16,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.banner_height = banner_height
+        self.banner_color = banner_color or DEFAULT_BANNER_COLOR
+        self.banner_kind = banner_kind if banner_kind in ("color", "image", "gif") else "color"
+        self.banner_b64 = banner_b64
+        self.accent_color = accent_color or ACCENT
+        self.gradient_cfg = normalize_gradient_cfg(gradient_cfg)
+        self.radius = radius
+
+        self._movie = None
+        self._temp_gif = None
+        self._cached_pm = None
+        self._phase = 0.0
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(45)
+        self._anim_timer.timeout.connect(self._tick_animation)
+
+        self._rebuild_media()
+        self._sync_timer()
+
+    def set_appearance(
+        self,
+        banner_color=None,
+        banner_kind=None,
+        banner_b64=None,
+        accent_color=None,
+        gradient_cfg=None,
+    ):
+        media_changed = False
+        if banner_color is not None and banner_color != self.banner_color:
+            self.banner_color = banner_color
+        if banner_kind is not None and banner_kind in ("color", "image", "gif"):
+            if banner_kind != self.banner_kind:
+                media_changed = True
+            self.banner_kind = banner_kind
+        if banner_b64 is not None or banner_kind == "color":
+            if banner_b64 != self.banner_b64:
+                media_changed = True
+            self.banner_b64 = banner_b64
+        if accent_color is not None:
+            self.accent_color = accent_color
+        if gradient_cfg is not None:
+            self.gradient_cfg = normalize_gradient_cfg(gradient_cfg)
+        if media_changed:
+            self._rebuild_media()
+        self._sync_timer()
+        self.update()
+
+    def _sync_timer(self):
+        if self.gradient_cfg.get("mode") == "animated":
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+
+    def _is_alive(self):
+        try:
+            _ = self.width()
+            return True
+        except RuntimeError:
+            return False
+
+    def _on_movie_frame_changed(self, _frame_num):
+        if not self._is_alive():
+            if self._movie is not None:
+                try:
+                    self._movie.stop()
+                except Exception:
+                    pass
+            return
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _tick_animation(self):
+        if not self._is_alive():
+            try:
+                self._anim_timer.stop()
+            except Exception:
+                pass
+            return
+        self._phase = (self._phase + 0.045) % (2.0 * math.pi)
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _cleanup_media(self):
+        if self._movie is not None:
+            try:
+                self._movie.frameChanged.disconnect(self._on_movie_frame_changed)
+            except Exception:
+                pass
+            try:
+                self._movie.stop()
+                self._movie.deleteLater()
+            except Exception:
+                pass
+            self._movie = None
+        if self._temp_gif is not None:
+            try:
+                if self._temp_gif.exists():
+                    self._temp_gif.unlink()
+            except OSError:
+                pass
+            self._temp_gif = None
+        self._cached_pm = None
+
+    def _rebuild_media(self):
+        self._cleanup_media()
+        if self.banner_kind == "gif" and self.banner_b64:
+            try:
+                raw = base64.b64decode(_strip_b64_prefix(self.banner_b64), validate=False)
+                tmp_dir = DATA_DIR / "tmp_banners"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_file = tmp_dir / f"banner_{secrets.token_hex(6)}.gif"
+                tmp_file.write_bytes(raw)
+                self._temp_gif = tmp_file
+                movie = QMovie(str(tmp_file))
+                if movie.isValid():
+                    self._movie = movie
+                    movie.frameChanged.connect(self._on_movie_frame_changed)
+                    movie.start()
+            except Exception:
+                pass
+        elif self.banner_kind == "image" and self.banner_b64:
+            w = max(self.width(), 324)
+            h = max(self.banner_height, 96)
+            self._cached_pm = _cover_pixmap_from_b64(self.banner_b64, w, h)
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.banner_kind == "image" and self.banner_b64 and self.width() > 0:
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            self._cached_pm = _cover_pixmap_from_b64(
+                self.banner_b64,
+                int(round(self.width() * dpr)),
+                int(round(self.banner_height * dpr)),
+            )
+        self.update()
+
+    def _draw_cover_pixmap(self, painter, pm, rect):
+        if pm is None or pm.isNull() or rect.width() <= 0 or rect.height() <= 0:
+            return
+        pw = float(pm.width())
+        ph = float(pm.height())
+        if pw <= 0 or ph <= 0:
+            return
+        scale = max(rect.width() / pw, rect.height() / ph)
+        draw_w = pw * scale
+        draw_h = ph * scale
+        dx = rect.x() + (rect.width() - draw_w) / 2.0
+        dy = rect.y() + (rect.height() - draw_h) / 2.0
+        painter.save()
+        painter.setClipRect(rect)
+        painter.drawPixmap(QRectF(dx, dy, draw_w, draw_h), pm, QRectF(0.0, 0.0, pw, ph))
+        painter.restore()
+
+    def _build_gradient(self, w, h):
+        mode = self.gradient_cfg.get("mode", "none")
+        effect = self.gradient_cfg.get("effect", "smooth")
+        colors = self.gradient_cfg.get("colors") or DEFAULT_GRADIENT_COLORS
+
+        if mode == "none":
+            ac = QColor(self.accent_color or ACCENT)
+            grad = QLinearGradient(0, 0, w, h)
+            grad.setColorAt(0.0, ac)
+            grad.setColorAt(1.0, _shift_hex_color(ac.name(), -35))
+            return grad
+
+        c1 = QColor(colors[0])
+        c2 = QColor(colors[1])
+        c3 = QColor(colors[2]) if len(colors) > 2 else c2
+
+        if mode == "animated":
+            shift = int(math.sin(self._phase) * 28)
+            c1 = _shift_hex_color(colors[0], shift)
+            c2 = _shift_hex_color(colors[1], -shift)
+            if len(colors) > 2:
+                c3 = _shift_hex_color(colors[2], shift // 2)
+
+        if effect == "wave":
+            grad = QLinearGradient(0, 0, w, h)
+            offset = 0.5 + 0.35 * math.sin(self._phase) if mode == "animated" else 0.5
+            grad.setColorAt(0.0, c1)
+            grad.setColorAt(max(0.1, min(0.9, offset)), c2)
+            grad.setColorAt(1.0, c3)
+        elif effect == "pulse":
+            pulse_alpha = int(175 + 75 * math.sin(self._phase * 1.6)) if mode == "animated" else 230
+            c2 = QColor(c2)
+            c2.setAlpha(max(95, min(255, pulse_alpha)))
+            grad = QLinearGradient(0, 0, w, 0)
+            grad.setColorAt(0.0, c1)
+            grad.setColorAt(0.5, c2)
+            grad.setColorAt(1.0, c3)
+        elif effect == "aurora":
+            grad = QLinearGradient(w * 0.15, 0, w * 0.85, h)
+            grad.setColorAt(0.0, c1)
+            grad.setColorAt(0.45, c3)
+            grad.setColorAt(1.0, c2)
+        else:
+            grad = QLinearGradient(0, 0, w, h)
+            grad.setColorAt(0.0, c1)
+            grad.setColorAt(0.5, c3)
+            grad.setColorAt(1.0, c2)
+        return grad
+
+    def paintEvent(self, event):
+        # Continutul (banner + fundal) se deseneaza intr-o imagine separata, apoi se decupeaza
+        # cu colturi rotunjite antialiasate; chenarul se deseneaza peste, ca sa nu se vada colturi.
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        img = QImage(
+            max(1, int(round(self.width() * dpr))),
+            max(1, int(round(self.height() * dpr))),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        w = float(self.width())
+        h = float(self.height())
+        r = max(0.0, min(float(self.radius), w / 2.0, h / 2.0))
+        full_rect = QRectF(0.0, 0.0, w, h)
+
+        outer_clip = QPainterPath()
+        outer_clip.addRoundedRect(full_rect, r, r)
+
+        painter.fillRect(full_rect, QColor(BG_SURFACE))
+
+        mode = self.gradient_cfg.get("mode", "none")
+        grad = self._build_gradient(w, h)
+
+        body_rect = QRectF(0.0, float(self.banner_height), w, max(0.0, h - float(self.banner_height)))
+        if mode != "none":
+            body_alpha = 0.24 if mode == "static" else (0.20 + 0.08 * math.sin(self._phase))
+            painter.save()
+            painter.setOpacity(max(0.12, min(0.40, body_alpha)))
+            painter.fillRect(body_rect, grad)
+            painter.restore()
+            painter.fillRect(body_rect, QColor(11, 13, 17, 130))
+
+        banner_rect = QRectF(0.0, 0.0, w, min(h, float(self.banner_height)))
+        painter.fillRect(banner_rect, QColor(self.banner_color or DEFAULT_BANNER_COLOR))
+        if self.banner_kind == "gif" and self._movie is not None:
+            frame_pm = self._movie.currentPixmap()
+            if not frame_pm.isNull():
+                self._draw_cover_pixmap(painter, frame_pm, banner_rect)
+        elif self.banner_kind == "image":
+            if (self._cached_pm is None or self._cached_pm.isNull()) and self.banner_b64 and w > 0:
+                self._cached_pm = _cover_pixmap_from_b64(self.banner_b64, int(w), int(self.banner_height))
+            if self._cached_pm is not None and not self._cached_pm.isNull():
+                self._draw_cover_pixmap(painter, self._cached_pm, banner_rect)
+
+        sep_pen = QPen(QColor(255, 255, 255, 26))
+        sep_pen.setWidthF(1.0)
+        painter.setPen(sep_pen)
+        painter.drawLine(QPoint(0, int(self.banner_height)), QPoint(int(w), int(self.banner_height)))
+
+        outside = QPainterPath()
+        outside.addRect(full_rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+        outside = outside.subtracted(outer_clip)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.fillPath(outside, QColor(0, 0, 0, 255))
+        painter.end()
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.drawImage(0, 0, img)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if mode != "none":
+            glow_pen = QPen(grad, 5.5)
+            painter.save()
+            painter.setOpacity(0.24 if mode == "static" else (0.22 + 0.10 * math.sin(self._phase)))
+            painter.drawRoundedRect(
+                QRectF(2.5, 2.5, max(1.0, w - 5.0), max(1.0, h - 5.0)),
+                max(2.0, r - 2.0),
+                max(2.0, r - 2.0),
+            )
+            painter.restore()
+
+            border_pen = QPen(grad, 2.2)
+            painter.setPen(border_pen)
+            painter.drawRoundedRect(
+                QRectF(1.1, 1.1, max(1.0, w - 2.2), max(1.0, h - 2.2)),
+                max(2.0, r - 1.0),
+                max(2.0, r - 1.0),
+            )
+        else:
+            border_pen = QPen(QColor(BORDER_STRONG), 1.4)
+            painter.setPen(border_pen)
+            painter.drawRoundedRect(
+                QRectF(0.7, 0.7, max(1.0, w - 1.4), max(1.0, h - 1.4)),
+                max(2.0, r - 0.7),
+                max(2.0, r - 0.7),
+            )
+
+        painter.end()
+
+    def closeEvent(self, event):
+        self._cleanup_media()
+        self._anim_timer.stop()
+        super().closeEvent(event)
+
+    def deleteLater(self):
+        self._cleanup_media()
+        self._anim_timer.stop()
+        super().deleteLater()
+
+
+class InlineProfilePopover(QWidget):
+    """Popover plutitor de profil: 1) sus doar bannerul, 2) jos cardul de profil cu culori/efecte si margini."""
+
+    ping_requested = pyqtSignal(str)
+    mention_requested = pyqtSignal(str)
+
+    def __init__(self, profile_data, is_online=False, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(340)
+
+        prof = profile_data if isinstance(profile_data, dict) else {}
+        username = str(prof.get("username") or "user")
+        self.username = username
+        self._last_global_pos = None
+
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(10, 10, 10, 10)
+        root_lay.setSpacing(0)
+
+        banner_h = 104
+        self._av_size = 64
+        ring_size = 70
+        av_top_y = banner_h - (ring_size // 2)
+        self.card = UnifiedProfileCardFrame(
+            banner_height=banner_h,
+            banner_color=prof.get("banner_color") or DEFAULT_BANNER_COLOR,
+            banner_kind=prof.get("banner_kind") or "color",
+            banner_b64=prof.get("banner_b64"),
+            accent_color=prof.get("avatar_color") or default_color_for(username),
+            gradient_cfg=normalize_gradient_cfg(prof.get("gradient")),
+            radius=16,
+            parent=self,
+        )
+        card_shadow = QGraphicsDropShadowEffect(self.card)
+        card_shadow.setBlurRadius(28)
+        card_shadow.setXOffset(0)
+        card_shadow.setYOffset(8)
+        card_shadow.setColor(QColor(0, 0, 0, 165))
+        self.card.setGraphicsEffect(card_shadow)
+
+        b_lay = QVBoxLayout(self.card)
+        b_lay.setContentsMargins(16, av_top_y + ring_size + 10, 16, 16)
+        b_lay.setSpacing(10)
+
+        top_badge_row = QHBoxLayout()
+        top_badge_row.setContentsMargins(0, 0, 0, 0)
+        top_badge_row.addStretch()
+        self.status_badge = make_badge("MEMBER", BG_ELEVATED, TEXT_SECONDARY, BORDER_STRONG)
+        top_badge_row.addWidget(self.status_badge)
+        b_lay.addLayout(top_badge_row)
+
+        self.av_ring = QFrame(self.card)
+        self.av_ring.setFixedSize(ring_size, ring_size)
+        self.av_ring.move(18, av_top_y)
+        self.av_ring.setStyleSheet(
+            f"background-color: {BG_SURFACE}; border: none; border-radius: {ring_size // 2}px;"
+        )
+        self.av_lay = QHBoxLayout(self.av_ring)
+        self.av_lay.setContentsMargins(3, 3, 3, 3)
+        self.av_lay.setSpacing(0)
+        self.avatar_lbl = make_avatar(username, self._av_size)
+        self.av_lay.addWidget(self.avatar_lbl, 0, Qt.AlignmentFlag.AlignCenter)
+        self.av_ring.raise_()
+
+        inner_card = QFrame()
+        inner_card.setStyleSheet(
+            f"QFrame {{ background-color: rgba(11, 13, 17, 0.84); border: 1px solid {BORDER_STRONG}; border-radius: 12px; }}"
+        )
+        ic_lay = QVBoxLayout(inner_card)
+        ic_lay.setContentsMargins(14, 12, 14, 12)
+        ic_lay.setSpacing(8)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(2)
+        self.disp_lbl = make_label(username, TEXT_PRIMARY, weight=700, size=17)
+        self.handle_lbl = make_label(f"@{username}", TEXT_MUTED, weight=500, size=12)
+        name_col.addWidget(self.disp_lbl)
+        name_col.addWidget(self.handle_lbl)
+        ic_lay.addLayout(name_col)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        ic_lay.addWidget(sep)
+
+        ic_lay.addWidget(make_label("STATUS", TEXT_MUTED, weight=700, size=9, spacing=0.9))
+        self.st_lbl = make_label("Available", TEXT_PRIMARY, size=12)
+        self.st_lbl.setWordWrap(True)
+        ic_lay.addWidget(self.st_lbl)
+
+        ic_lay.addSpacing(2)
+        ic_lay.addWidget(make_label("ABOUT ME", TEXT_MUTED, weight=700, size=9, spacing=0.9))
+        self.bio_lbl = make_label("No bio", TEXT_MUTED, size=12)
+        self.bio_lbl.setWordWrap(True)
+        ic_lay.addWidget(self.bio_lbl)
+
+        b_lay.addWidget(inner_card)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        ping_btn = QPushButton("Ping")
+        ping_btn.setObjectName("primaryBtn")
+        ping_btn.setMinimumHeight(34)
+        ping_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ping_btn.clicked.connect(self._on_ping)
+
+        mention_btn = QPushButton("Mention")
+        mention_btn.setObjectName("secondaryBtn")
+        mention_btn.setMinimumHeight(34)
+        mention_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mention_btn.clicked.connect(self._on_mention)
+
+        act_row.addWidget(ping_btn, 1)
+        act_row.addWidget(mention_btn, 1)
+        b_lay.addLayout(act_row)
+
+        root_lay.addWidget(self.card)
+        self.update_profile_data(prof, is_online=is_online)
+
+    def update_profile_data(self, profile_data, is_online=False):
+        prof = profile_data if isinstance(profile_data, dict) else {}
+        username = str(prof.get("username") or self.username or "user")
+        disp_name = str(prof.get("display_name") or username)
+        status_note = str(prof.get("status_note") or "Available")
+        bio = str(prof.get("bio") or "")
+        av_color = prof.get("avatar_color") or default_color_for(username)
+        av_b64 = prof.get("avatar_b64")
+        ban_color = prof.get("banner_color") or DEFAULT_BANNER_COLOR
+        ban_kind = prof.get("banner_kind") or "color"
+        ban_b64 = prof.get("banner_b64")
+        grad_cfg = normalize_gradient_cfg(prof.get("gradient"))
+
+        self.card.set_appearance(
+            banner_color=ban_color,
+            banner_kind=ban_kind,
+            banner_b64=ban_b64,
+            accent_color=av_color,
+            gradient_cfg=grad_cfg,
+        )
+
+        badge_text = "ONLINE" if is_online else "MEMBER"
+        badge_bg = "rgba(46, 160, 67, 0.18)" if is_online else BG_ELEVATED
+        badge_fg = SUCCESS if is_online else TEXT_SECONDARY
+        badge_border = "rgba(46, 160, 67, 0.45)" if is_online else BORDER_STRONG
+        self.status_badge.setText(badge_text)
+        self.status_badge.setVisible(bool(is_online))
+        self.status_badge.setStyleSheet(
+            f"background-color: {badge_bg}; color: {badge_fg};"
+            f" border: 1px solid {badge_border}; border-radius: 5px;"
+            f" padding: 2px 8px; font-size: 11px; font-weight: 600;"
+        )
+
+        new_av = make_avatar(disp_name, self._av_size, custom_color=av_color, avatar_b64=av_b64)
+        self.av_lay.removeWidget(self.avatar_lbl)
+        self.avatar_lbl.deleteLater()
+        self.avatar_lbl = new_av
+        self.av_lay.addWidget(self.avatar_lbl, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self.disp_lbl.setText(disp_name)
+        self.disp_lbl.setStyleSheet(
+            f"color: {av_color or TEXT_PRIMARY}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-weight: 700; font-size: 17px;"
+        )
+        self.handle_lbl.setText(f"@{username}")
+        self.st_lbl.setText(status_note)
+        self.bio_lbl.setText(bio if bio else "No bio")
+        self.bio_lbl.setStyleSheet(
+            f"color: {TEXT_SECONDARY if bio else TEXT_MUTED}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-size: 12px;"
+        )
+        if self.layout() is not None:
+            self.layout().activate()
+        self.adjustSize()
+
+    def _on_ping(self):
+        self.ping_requested.emit(self.username)
+        self.close()
+
+    def _on_mention(self):
+        self.mention_requested.emit(self.username)
+        self.close()
+
+    def popup_near(self, anchor_widget):
+        if self.layout() is not None:
+            self.layout().activate()
+        self.adjustSize()
+        global_pos = None
+        if anchor_widget is not None:
+            try:
+                if anchor_widget.isVisible():
+                    global_pos = anchor_widget.mapToGlobal(QPoint(anchor_widget.width() + 12, -90))
+            except RuntimeError:
+                global_pos = None
+        if global_pos is None:
+            if self._last_global_pos is not None:
+                global_pos = self._last_global_pos
+            else:
+                global_pos = QPoint(140, 120)
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 12, min(global_pos.x(), avail.right() - self.width() - 12))
+            y = max(avail.top() + 16, min(global_pos.y(), avail.bottom() - self.height() - 24))
+            global_pos = QPoint(x, y)
+        self._last_global_pos = global_pos
+        self.move(global_pos)
+        self.show()
+
+    def cleanup_resources(self):
+        self.card._anim_timer.stop()
+        self.card._cleanup_media()
+
+
+# ---------- Mentions / Pings & Room Members Popover ----------
+
+MENTION_TOKEN_RE = re.compile(r"(?<![\w@])@(everyone|here|[\w.\-]{2,24})", re.IGNORECASE)
+
+
+def parse_message_mentions(text, current_username="", current_display_name=""):
+    """Return dict with ping metadata: has_everyone, has_here, targets(list[str]), is_ping_for_me(bool)."""
+    if not text or not isinstance(text, str):
+        return {"has_everyone": False, "has_here": False, "targets": [], "is_ping_for_me": False}
+    matches = MENTION_TOKEN_RE.findall(text)
+    has_everyone = False
+    has_here = False
+    targets = []
+    seen = set()
+    me_u = (current_username or "").strip().casefold()
+    me_d = (current_display_name or "").strip().casefold()
+    is_for_me = False
+
+    for raw_tok in matches:
+        tok_cf = raw_tok.casefold()
+        if tok_cf == "everyone":
+            has_everyone = True
+            is_for_me = True
+        elif tok_cf == "here":
+            has_here = True
+            is_for_me = True
+        else:
+            if tok_cf not in seen:
+                seen.add(tok_cf)
+                targets.append(raw_tok)
+            if (me_u and tok_cf == me_u) or (me_d and tok_cf == me_d):
+                is_for_me = True
+
+    return {
+        "has_everyone": has_everyone,
+        "has_here": has_here,
+        "targets": targets,
+        "is_ping_for_me": is_for_me,
+    }
+
+
+def format_rich_message_html(text, current_username="", current_display_name=""):
+    """Escape plain text safely and style @everyone, @here and @username tokens as highlighted pills."""
+    if not text:
+        return ""
+    me_u = (current_username or "").strip().casefold()
+    me_d = (current_display_name or "").strip().casefold()
+    parts = []
+    last_idx = 0
+    for m in MENTION_TOKEN_RE.finditer(text):
+        start, end = m.span()
+        if start > last_idx:
+            parts.append(_html.escape(text[last_idx:start]).replace("\n", "<br>"))
+        token_full = text[start:end]
+        ident = m.group(1)
+        ident_cf = ident.casefold()
+        escaped_tok = _html.escape(token_full)
+        if ident_cf in ("everyone", "here"):
+            parts.append(
+                f'<span style="background-color: rgba(245, 166, 35, 0.24); color: #ffd166;'
+                f' border-radius: 4px; padding: 1px 5px; font-weight: 700;">{escaped_tok}</span>'
+            )
+        elif (me_u and ident_cf == me_u) or (me_d and ident_cf == me_d):
+            parts.append(
+                f'<span style="background-color: rgba(245, 166, 35, 0.22); color: #ffcf5c;'
+                f' border-radius: 4px; padding: 1px 5px; font-weight: 700;">{escaped_tok}</span>'
+            )
+        else:
+            parts.append(
+                f'<span style="background-color: rgba(94, 106, 210, 0.25); color: #a5b4fc;'
+                f' border-radius: 4px; padding: 1px 5px; font-weight: 600;">{escaped_tok}</span>'
+            )
+        last_idx = end
+    if last_idx < len(text):
+        parts.append(_html.escape(text[last_idx:]).replace("\n", "<br>"))
+    return "".join(parts)
+
+
+class RoomMembersPopover(QWidget):
+    """Popover showing room members (Online & Offline) with quick Mention / Ping / Profile actions."""
+
+    mention_selected = pyqtSignal(str)
+    ping_selected = pyqtSignal(str)
+    profile_selected = pyqtSignal(str, object)
+
+    def __init__(self, room_name, room_code, members_info, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(324)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(0)
+
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background-color: {BG_SURFACE}; border: 1px solid {BORDER_STRONG}; border-radius: 14px; }}"
+        )
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(26)
+        shadow.setXOffset(0)
+        shadow.setYOffset(8)
+        shadow.setColor(QColor(0, 0, 0, 165))
+        card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_col.addWidget(make_label(f"#{room_name}", TEXT_PRIMARY, weight=700, size=14))
+        online_cnt = sum(1 for m in members_info if m.get("online"))
+        title_col.addWidget(
+            make_label(
+                f"{online_cnt} online · {len(members_info)} members",
+                TEXT_SECONDARY,
+                size=11,
+            )
+        )
+        hdr.addLayout(title_col, 1)
+        hdr.addWidget(make_badge(room_code, BG_ELEVATED, ACCENT_HOVER, BORDER_STRONG))
+        lay.addLayout(hdr)
+
+        ping_all_btn = QPushButton("  Mention @everyone")
+        ping_all_btn.setObjectName("secondaryBtn")
+        ping_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ping_all_btn.clicked.connect(lambda: (self.mention_selected.emit("everyone"), self.close()))
+        lay.addWidget(ping_all_btn)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        lay.addWidget(sep)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(320)
+        list_host = QWidget()
+        list_host.setStyleSheet("background: transparent;")
+        list_lay = QVBoxLayout(list_host)
+        list_lay.setContentsMargins(0, 0, 2, 0)
+        list_lay.setSpacing(6)
+
+        if not members_info:
+            list_lay.addWidget(make_label("No members yet", TEXT_MUTED, size=12))
+        else:
+            for m in members_info:
+                uname = m.get("username") or "?"
+                disp = m.get("display_name") or uname
+                is_on = bool(m.get("online"))
+                is_me = bool(m.get("is_me"))
+                av_color = m.get("avatar_color") or default_color_for(uname)
+                av_b64 = m.get("avatar_b64")
+
+                row = QFrame()
+                row.setStyleSheet(
+                    f"QFrame {{ background-color: {BG_CARD}; border: 1px solid {BORDER_SUBTLE}; border-radius: 9px; }}"
+                    f"QFrame:hover {{ background-color: {BG_ELEVATED}; border: 1px solid {BORDER_STRONG}; }}"
+                )
+                r_lay = QHBoxLayout(row)
+                r_lay.setContentsMargins(9, 7, 9, 7)
+                r_lay.setSpacing(9)
+
+                av_lbl = make_avatar(disp, 30, custom_color=av_color, avatar_b64=av_b64)
+                av_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                av_lbl.mousePressEvent = lambda ev, u=uname, w=av_lbl: (
+                    self.close(),
+                    self.profile_selected.emit(u, w),
+                )
+                r_lay.addWidget(av_lbl)
+
+                info_c = QVBoxLayout()
+                info_c.setSpacing(1)
+                n_row = QHBoxLayout()
+                n_row.setSpacing(5)
+                n_row.addWidget(make_label(disp, av_color if is_on else TEXT_SECONDARY, weight=600, size=12))
+                if is_me:
+                    n_row.addWidget(make_badge("YOU", ACCENT_SUBTLE, ACCENT_HOVER, "rgba(110, 123, 242, 0.35)"))
+                n_row.addStretch()
+                info_c.addLayout(n_row)
+
+                st_row = QHBoxLayout()
+                st_row.setSpacing(5)
+                dot = QLabel()
+                dot.setFixedSize(7, 7)
+                dot.setStyleSheet(
+                    f"background-color: {SUCCESS if is_on else TEXT_MUTED}; border-radius: 3px; border: none;"
+                )
+                st_txt = f"@{uname} · {'Online' if is_on else 'Offline'}"
+                st_row.addWidget(dot)
+                st_row.addWidget(make_label(st_txt, TEXT_MUTED, size=10))
+                st_row.addStretch()
+                info_c.addLayout(st_row)
+
+                r_lay.addLayout(info_c, 1)
+
+                if not is_me:
+                    m_btn = QPushButton("@")
+                    m_btn.setFixedSize(26, 26)
+                    m_btn.setToolTip(f"Ping / Mention @{uname}")
+                    m_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    m_btn.setStyleSheet(
+                        f"QPushButton {{ background-color: {BG_BASE}; color: {TEXT_SECONDARY};"
+                        f" border: 1px solid {BORDER_STRONG}; border-radius: 6px; font-weight: 700; font-size: 12px; }}"
+                        f"QPushButton:hover {{ background-color: {ACCENT}; color: #ffffff; border: 1px solid {ACCENT}; }}"
+                    )
+                    m_btn.clicked.connect(lambda _=False, u=uname: (self.mention_selected.emit(u), self.close()))
+                    r_lay.addWidget(m_btn)
+
+                list_lay.addWidget(row)
+
+        list_lay.addStretch()
+        scroll.setWidget(list_host)
+        lay.addWidget(scroll)
+
+        outer.addWidget(card)
+
+    def popup_below(self, anchor_widget):
+        self.adjustSize()
+        if anchor_widget is not None and anchor_widget.isVisible():
+            pos = anchor_widget.mapToGlobal(QPoint(anchor_widget.width() - self.width(), anchor_widget.height() + 6))
+        else:
+            pos = QPoint(300, 90)
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 12, min(pos.x(), avail.right() - self.width() - 12))
+            y = max(avail.top() + 12, min(pos.y(), avail.bottom() - self.height() - 12))
+            pos = QPoint(x, y)
+        self.move(pos)
+        self.show()
+
+
+# ---------- Message Row (Right-Click Context Menu + Click Profile) ----------
+
+class MessageRow(QFrame):
+    profile_clicked = pyqtSignal(str, object)
+    delete_clicked = pyqtSignal(str)
+    copy_text_clicked = pyqtSignal(str)
+    mention_user_clicked = pyqtSignal(str)
+    ping_user_clicked = pyqtSignal(str)
+
+    def __init__(
+        self,
+        display_name,
+        username,
+        text,
+        time_str,
+        is_mine,
+        custom_color=None,
+        avatar_b64=None,
+        attachment=None,
+        message_id="",
+        deleted=False,
+        current_username="",
+        current_display_name="",
+    ):
+        super().__init__()
+        self.username = username
+        self.display_name = display_name or username
+        self.is_mine = is_mine
+        self.text = text
+        self.time_str = time_str
+        self.message_id = message_id or ""
+        self.deleted = bool(deleted)
+        self.current_username = current_username or ""
+        self.current_display_name = current_display_name or ""
+        self.attachment = None if self.deleted else (attachment if isinstance(attachment, dict) else None)
+        self._movie = None
+        self._temp_gif_path = None
+
+        self.mention_info = (
+            {"has_everyone": False, "has_here": False, "targets": [], "is_ping_for_me": False}
+            if self.deleted
+            else parse_message_mentions(text, self.current_username, self.current_display_name)
+        )
+        self.is_ping_highlighted = bool(self.mention_info.get("is_ping_for_me"))
+        self.has_any_mention = bool(
+            self.is_ping_highlighted or self.mention_info.get("targets")
+        )
+
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+        self.setObjectName("msgRow")
+        if self.is_ping_highlighted:
+            self.setStyleSheet(
+                "QFrame#msgRow { background-color: rgba(245, 166, 35, 0.10); border: none;"
+                " border-left: 3px solid #f5a623; border-radius: 10px; }"
+                "QFrame#msgRow:hover { background-color: rgba(245, 166, 35, 0.16); }"
+            )
+        elif self.has_any_mention:
+            self.setStyleSheet(
+                "QFrame#msgRow { background-color: rgba(94, 106, 210, 0.08); border: none;"
+                " border-left: 3px solid #6e7bf2; border-radius: 10px; }"
+                "QFrame#msgRow:hover { background-color: rgba(94, 106, 210, 0.14); }"
+            )
+        elif is_mine:
+            self.setStyleSheet(
+                "QFrame#msgRow { background-color: rgba(94, 106, 210, 0.07); border: none; border-radius: 12px; }"
+                "QFrame#msgRow:hover { background-color: rgba(94, 106, 210, 0.12); }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#msgRow { background-color: transparent; border: none; border-radius: 12px; }"
+                "QFrame#msgRow:hover { background-color: rgba(255, 255, 255, 0.035); }"
+            )
+
+        self.outer = QHBoxLayout(self)
+        self.outer.setContentsMargins(14, 9, 14, 9)
+        self.outer.setSpacing(14)
+        self.outer.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        avatar_seed = display_name or username
+        self.avatar = make_avatar(avatar_seed, 38, custom_color=custom_color, avatar_b64=avatar_b64)
+        self.avatar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.avatar.setToolTip(f"View {display_name or username}'s profile")
+        self.avatar.mousePressEvent = self._on_avatar_click
+        self.outer.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignTop)
+
+        content_col = QVBoxLayout()
+        content_col.setContentsMargins(0, 0, 0, 0)
+        content_col.setSpacing(5)
+        content_col.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        self.header_row = QHBoxLayout()
+        self.header_row.setContentsMargins(0, 0, 0, 0)
+        self.header_row.setSpacing(8)
+
+        author_color = (
+            custom_color
+            if custom_color
+            else (ACCENT_HOVER if is_mine else default_color_for(username))
+        )
+        self.author_lbl = make_label(
+            display_name or username,
+            color=author_color,
+            weight=600,
+            size=14,
+        )
+        self.author_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.author_lbl.mousePressEvent = self._on_avatar_click
+        self.header_row.addWidget(self.author_lbl)
+
+        self.handle_lbl = None
+        if username and display_name and display_name.casefold() != username.casefold():
+            self.handle_lbl = make_label(f"@{username}", color=TEXT_MUTED, weight=500, size=11)
+            self.header_row.addWidget(self.handle_lbl)
+
+        if time_str:
+            self.header_row.addWidget(make_label(time_str, color=TEXT_MUTED, weight=500, size=11))
+
+        self.header_row.addStretch()
+        content_col.addLayout(self.header_row)
+
+        if self.deleted:
+            del_lbl = make_label("Message deleted", color=TEXT_MUTED, weight=400, size=13)
+            content_col.addWidget(del_lbl)
+        elif text:
+            body = QLabel()
+            if self.has_any_mention:
+                body.setTextFormat(Qt.TextFormat.RichText)
+                body.setText(
+                    format_rich_message_html(
+                        text,
+                        current_username=self.current_username,
+                        current_display_name=self.current_display_name,
+                    )
+                )
+            else:
+                body.setTextFormat(Qt.TextFormat.PlainText)
+                body.setText(text)
+            body.setWordWrap(True)
+            body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            body.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            body.customContextMenuRequested.connect(self._show_context_menu)
+            body.setStyleSheet(
+                f"color: {TEXT_PRIMARY}; background: transparent; border: none;"
+                f" padding: 0px; margin: 0px; font-size: 14px; font-weight: 400;"
+            )
+            content_col.addWidget(body)
+
+        if self.attachment:
+            att_widget = self._build_attachment_widget(self.attachment)
+            if att_widget is not None:
+                content_col.addWidget(att_widget, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.outer.addLayout(content_col, 1)
+
+    def _on_avatar_click(self, ev):
+        if hasattr(ev, "button") and ev.button() != Qt.MouseButton.LeftButton:
+            return
+        self.profile_clicked.emit(self.username, self.avatar)
+
+    def _show_context_menu(self, pos):
+        menu = QMenu(self)
+
+        if self.text and not self.deleted:
+            act_copy = QAction("Copy Message Text", menu)
+            act_copy.triggered.connect(lambda: self.copy_text_clicked.emit(self.text))
+            menu.addAction(act_copy)
+
+        if self.username:
+            act_profile = QAction(f"View Profile (@{self.username})", menu)
+            act_profile.triggered.connect(lambda: self.profile_clicked.emit(self.username, self.avatar))
+            menu.addAction(act_profile)
+
+            act_mention = QAction(f"Mention @{self.username}", menu)
+            act_mention.triggered.connect(lambda: self.mention_user_clicked.emit(self.username))
+            menu.addAction(act_mention)
+
+            act_ping = QAction(f"Ping @{self.username}", menu)
+            act_ping.triggered.connect(lambda: self.ping_user_clicked.emit(self.username))
+            menu.addAction(act_ping)
+
+        if self.is_mine and not self.deleted and self.message_id:
+            menu.addSeparator()
+            act_del = QAction("Delete Message", menu)
+            act_del.triggered.connect(lambda: self.delete_clicked.emit(self.message_id))
+            menu.addAction(act_del)
+
+        global_pos = self.mapToGlobal(pos) if isinstance(pos, QPoint) else QPoint(0, 0)
+        menu.exec(global_pos)
+
+    def _build_attachment_widget(self, att):
+        kind = att.get("kind")
+        b64_data = att.get("data_b64", "")
+        label_name = str(att.get("name") or "")
+
+        bubble = QFrame()
+        bubble.setObjectName("mediaBubble")
+        b_lay = QVBoxLayout(bubble)
+        b_lay.setContentsMargins(10, 10, 10, 10)
+        b_lay.setSpacing(6)
+
+        if kind == "gif" and isinstance(b64_data, str) and b64_data.strip():
+            try:
+                raw = base64.b64decode(b64_data, validate=True)
+                tmp_dir = DATA_DIR / "tmp_media"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_file = tmp_dir / f"gif_{secrets.token_hex(6)}.gif"
+                tmp_file.write_bytes(raw)
+                self._temp_gif_path = tmp_file
+
+                movie_lbl = QLabel()
+                movie_lbl.setStyleSheet("background: transparent; border: none;")
+                movie = QMovie(str(tmp_file))
+                if movie.isValid():
+                    probe = QImage()
+                    probe.loadFromData(raw)
+                    max_w, max_h = 300, 220
+                    if not probe.isNull() and (probe.width() > max_w or probe.height() > max_h):
+                        scale_ratio = min(max_w / probe.width(), max_h / probe.height())
+                        movie.setScaledSize(
+                            QSize(
+                                max(64, int(probe.width() * scale_ratio)),
+                                max(64, int(probe.height() * scale_ratio)),
+                            )
+                        )
+                    movie_lbl.setMovie(movie)
+                    self._movie = movie
+                    b_lay.addWidget(movie_lbl)
+                    movie.start()
+                else:
+                    pm = b64_to_scaled_pixmap(b64_data, 300, 220)
+                    if pm:
+                        movie_lbl.setPixmap(pm)
+                        b_lay.addWidget(movie_lbl)
+            except Exception:
+                b_lay.addWidget(make_label("Unable to render GIF attachment.", TEXT_MUTED, size=12))
+        else:
+            pm = b64_to_scaled_pixmap(b64_data, 320, 240)
+            img_lbl = QLabel()
+            img_lbl.setStyleSheet("background: transparent; border: none;")
+            if pm:
+                img_lbl.setPixmap(pm)
+                b_lay.addWidget(img_lbl)
+            else:
+                b_lay.addWidget(make_label("Image attachment preview unavailable.", TEXT_MUTED, size=12))
+
+        if label_name and kind == "image":
+            cap = make_label(label_name, TEXT_MUTED, size=11)
+            b_lay.addWidget(cap)
+
+        return bubble
+
+    def deleteLater(self):
+        if self._movie is not None:
+            try:
+                self._movie.stop()
+            except Exception:
+                pass
+            self._movie = None
+        if self._temp_gif_path is not None:
+            try:
+                if self._temp_gif_path.exists():
+                    self._temp_gif_path.unlink()
+            except OSError:
+                pass
+            self._temp_gif_path = None
+        super().deleteLater()
+
+    def update_profile(self, display_name, custom_color=None, avatar_b64=None):
+        self.display_name = display_name or self.username
+        avatar_seed = self.display_name
+        new_av = make_avatar(avatar_seed, 38, custom_color=custom_color, avatar_b64=avatar_b64)
+        new_av.setCursor(Qt.CursorShape.PointingHandCursor)
+        new_av.setToolTip(f"View {self.display_name}'s profile")
+        new_av.mousePressEvent = self._on_avatar_click
+
+        idx = self.outer.indexOf(self.avatar)
+        self.outer.removeWidget(self.avatar)
+        self.avatar.deleteLater()
+        self.avatar = new_av
+        if idx >= 0:
+            self.outer.insertWidget(idx, self.avatar, 0, Qt.AlignmentFlag.AlignTop)
+        else:
+            self.outer.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignTop)
+
+        author_color = (
+            custom_color
+            if custom_color
+            else (ACCENT_HOVER if self.is_mine else default_color_for(self.username))
+        )
+        self.author_lbl.setText(self.display_name)
+        self.author_lbl.setStyleSheet(
+            f"color: {author_color}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-weight: 600; font-size: 14px;"
+        )
+
+        show_handle = bool(self.username and display_name and display_name.casefold() != self.username.casefold())
+        if show_handle:
+            if self.handle_lbl is None:
+                self.handle_lbl = make_label(f"@{self.username}", color=TEXT_MUTED, weight=500, size=11)
+                self.header_row.insertWidget(1, self.handle_lbl)
+            else:
+                self.handle_lbl.setText(f"@{self.username}")
+                self.handle_lbl.setVisible(True)
+        elif self.handle_lbl is not None:
+            self.handle_lbl.setVisible(False)
+
+    def mark_deleted(self):
+        self.deleted = True
+        self.attachment = None
+        for i in reversed(range(self.outer.count())):
+            item = self.outer.itemAt(i)
+            lay = item.layout() if item else None
+            if lay and lay is not self.header_row:
+                while lay.count() > 1:
+                    sub = lay.takeAt(1)
+                    if sub.widget():
+                        sub.widget().deleteLater()
+                lay.addWidget(make_label("Message deleted", color=TEXT_MUTED, weight=400, size=13))
+
+
+# ---------- Authenticated Dashboard ----------
+
+class DashboardPage(QWidget):
+    logged_out = pyqtSignal()
+
+    def __init__(self, username, ws):
+        super().__init__()
+        self.username = username
+        self.ws = ws
+        self.online = True
+        self.ws_token = ""
+        self.ws_password = ""
+        self.room_members_cache = {}
+        self.room_members_loaded = set()
+        self._members_retry = {}
+        self._closing = False
+        self._reconnecting = False
+        self._reconnect_attempts = 0
+        self._reconnect_worker = None
+        self.active_room_code = None
+        self._workers = set()
+        self._active_popover = None
+
+        self.profile_file = DATA_DIR / f"profile_{username.casefold()}.json"
+        self.profile = load_json(self.profile_file, {})
+        if not isinstance(self.profile, dict):
+            self.profile = {}
+
+        self.display_name = (
+            self.profile.get("display_name")
+            if isinstance(self.profile.get("display_name"), str) and self.profile.get("display_name").strip()
+            else username
+        )
+        self.status_note = (
+            self.profile.get("status_note")
+            if isinstance(self.profile.get("status_note"), str)
+            else "Available"
+        )
+        self.avatar_color = (
+            self.profile.get("avatar_color")
+            if isinstance(self.profile.get("avatar_color"), str) and self.profile.get("avatar_color") in AVATAR_COLORS
+            else default_color_for(username)
+        )
+        self.avatar_b64 = (
+            self.profile.get("avatar_b64")
+            if isinstance(self.profile.get("avatar_b64"), str) and self.profile.get("avatar_b64").strip()
+            else None
+        )
+        self.bio_text = (
+            self.profile.get("bio")
+            if isinstance(self.profile.get("bio"), str)
+            else ""
+        )
+        self.banner_color = (
+            self.profile.get("banner_color")
+            if isinstance(self.profile.get("banner_color"), str) and re.match(r"^#[0-9a-fA-F]{6}$", self.profile.get("banner_color").strip())
+            else DEFAULT_BANNER_COLOR
+        )
+        self.banner_kind = (
+            self.profile.get("banner_kind")
+            if self.profile.get("banner_kind") in ("color", "image", "gif")
+            else "color"
+        )
+        self.banner_b64 = (
+            self.profile.get("banner_b64")
+            if isinstance(self.profile.get("banner_b64"), str) and self.profile.get("banner_b64").strip()
+            else None
+        )
+        self.gradient_cfg = normalize_gradient_cfg(self.profile.get("gradient"))
+        self.peer_profiles = self.profile.get("peer_profiles") if isinstance(self.profile.get("peer_profiles"), dict) else {}
+        self.online_users = []
+        self.room_avatars = self.profile.get("room_avatars") if isinstance(self.profile.get("room_avatars"), dict) else {}
+        self.room_owners = {}  # cod camera -> username creator (venit de la server)
+
+        self.rooms = self.profile.get("rooms")
+        if not isinstance(self.rooms, list) or not self.rooms:
+            self.rooms = [{"code": "GLOBAL-0001", "name": "General Lobby"}]
+        self.friends = self.profile.get("friends") if isinstance(self.profile.get("friends"), list) else []
+        self.outgoing_requests = (
+            self.profile.get("outgoing_requests")
+            if isinstance(self.profile.get("outgoing_requests"), list)
+            else []
+        )
+        self.incoming_requests = (
+            self.profile.get("incoming_requests")
+            if isinstance(self.profile.get("incoming_requests"), list)
+            else []
+        )
+        self.peer_avatars_file = DATA_DIR / f"peers_{username.casefold()}.json"
+        self.peer_avatars = load_json(self.peer_avatars_file, {})
+        if not isinstance(self.peer_avatars, dict):
+            self.peer_avatars = {}
+        self.save_profile()
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # --- LEFT SIDEBAR ---
+        sidebar = QFrame()
+        self.sidebar = sidebar
+        self.sidebar.setMinimumWidth(68)
+        self.sidebar.setMaximumWidth(260)
+        self.sidebar.setFixedWidth(260)
+        sidebar.setStyleSheet(
+            f"QFrame {{ background-color: {BG_SURFACE}; border-right: 1px solid {BORDER_SUBTLE}; }}"
+        )
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(14, 16, 14, 16)
+        sb_layout.setSpacing(8)
+
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(4, 0, 4, 6)
+        brand_row.setSpacing(9)
+        b_logo = QLabel()
+        b_logo.setPixmap(make_vector_icon("logo", size=22).pixmap(22, 22))
+        b_logo.setStyleSheet("background: transparent; border: none;")
+        brand_row.addWidget(b_logo)
+        brand_row.addWidget(make_label("MultiChat", TEXT_PRIMARY, weight=800, size=15))
+        brand_row.addStretch()
+        sb_layout.addLayout(brand_row)
+
+        profile_card = QFrame()
+        profile_card.setObjectName("subCard")
+        p_lay = QHBoxLayout(profile_card)
+        p_lay.setContentsMargins(10, 9, 10, 9)
+        p_lay.setSpacing(10)
+
+        self.sidebar_avatar = make_avatar(
+            self.display_name, 38, custom_color=self.avatar_color, avatar_b64=self.avatar_b64
+        )
+        p_lay.addWidget(self.sidebar_avatar)
+
+        u_col = QVBoxLayout()
+        u_col.setContentsMargins(0, 0, 0, 0)
+        u_col.setSpacing(2)
+
+        self.sidebar_display_lbl = make_label(self.display_name, TEXT_PRIMARY, weight=700, size=13)
+        self.sidebar_handle_lbl = make_label(f"@{self.username}", TEXT_MUTED, weight=500, size=11)
+
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 2, 0, 0)
+        status_row.setSpacing(6)
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(7, 7)
+        self.status_dot.setStyleSheet(f"background-color: {SUCCESS}; border: none; border-radius: 3px;")
+        self.conn_status = make_label("Connected", TEXT_SECONDARY, weight=500, size=11)
+        status_row.addWidget(self.status_dot)
+        status_row.addWidget(self.conn_status)
+        status_row.addStretch()
+
+        u_col.addWidget(self.sidebar_display_lbl)
+        u_col.addWidget(self.sidebar_handle_lbl)
+        u_col.addLayout(status_row)
+
+        p_lay.addLayout(u_col, 1)
+
+        self.customize_icon_btn = QPushButton()
+        self.customize_icon_btn.setObjectName("iconActionBtn")
+        self.customize_icon_btn.setCheckable(True)
+        self.customize_icon_btn.setFixedSize(32, 32)
+        self.customize_icon_btn.setIcon(make_vector_icon("sliders", TEXT_PRIMARY, 15))
+        self.customize_icon_btn.setIconSize(QSize(15, 15))
+        self.customize_icon_btn.setToolTip("Customize Profile")
+        self.customize_icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.customize_icon_btn.clicked.connect(self.show_profile_view)
+
+        p_lay.addWidget(self.customize_icon_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        sb_layout.addWidget(profile_card)
+        sb_layout.addSpacing(6)
+
+        self.nav_home_btn = QPushButton("  Home")
+        self.nav_home_btn.setIcon(make_vector_icon("home", TEXT_PRIMARY, 16))
+        self.nav_home_btn.setIconSize(QSize(16, 16))
+
+        self.nav_friends_btn = QPushButton("  Friends")
+        self.nav_friends_btn.setIcon(make_vector_icon("users", TEXT_PRIMARY, 16))
+        self.nav_friends_btn.setIconSize(QSize(16, 16))
+
+        for btn in (self.nav_home_btn, self.nav_friends_btn):
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; background: transparent; color: {TEXT_SECONDARY};"
+                f" border: 1px solid transparent; border-radius: 8px; padding: 9px 12px; font-weight: 600; font-size: 13px; }}"
+                f"QPushButton:hover {{ background: {BG_ELEVATED}; color: {TEXT_PRIMARY}; }}"
+                f"QPushButton:checked {{ background: {BG_ELEVATED}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_STRONG}; }}"
+            )
+            sb_layout.addWidget(btn)
+
+        self.nav_home_btn.clicked.connect(self.show_home_view)
+        self.nav_friends_btn.clicked.connect(self.show_friends_view)
+
+        sb_layout.addSpacing(10)
+        rooms_hdr_row = QHBoxLayout()
+        rooms_hdr_row.setContentsMargins(6, 0, 6, 0)
+        rooms_hdr_row.addWidget(make_label("ROOMS", TEXT_MUTED, weight=700, size=10, spacing=0.8))
+        rooms_hdr_row.addStretch()
+        add_room_btn = QPushButton()
+        add_room_btn.setFixedSize(24, 24)
+        add_room_btn.setIcon(make_vector_icon("plus", TEXT_SECONDARY, 13))
+        add_room_btn.setIconSize(QSize(13, 13))
+        add_room_btn.setToolTip("Create or join a room")
+        add_room_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_room_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {BORDER_STRONG}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: {BG_ELEVATED}; border: 1px solid {ACCENT}; }}"
+        )
+        add_room_btn.clicked.connect(self.show_home_view)
+        rooms_hdr_row.addWidget(add_room_btn)
+        sb_layout.addLayout(rooms_hdr_row)
+
+        self.rooms_list = QListWidget()
+        self.rooms_list.setIconSize(QSize(26, 26))
+        self.rooms_list.setStyleSheet(
+            f"QListWidget {{ background: transparent; border: none; outline: none; }}"
+            f"QListWidget::item {{ background: transparent; border: 1px solid transparent;"
+            f" border-radius: 9px; padding: 9px 10px; margin-bottom: 2px; color: {TEXT_SECONDARY}; font-size: 13px; }}"
+            f"QListWidget::item:hover {{ background: {BG_CARD}; color: {TEXT_PRIMARY}; }}"
+            f"QListWidget::item:selected {{ background: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.35); color: {TEXT_PRIMARY}; }}"
+        )
+        self.rooms_list.itemClicked.connect(self.on_room_item_clicked)
+        self.rooms_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.rooms_list.customContextMenuRequested.connect(self.on_rooms_list_context_menu)
+        sb_layout.addWidget(self.rooms_list)
+
+        logout_btn = QPushButton("  Sign Out")
+        logout_btn.setIcon(make_vector_icon("logout", TEXT_SECONDARY, 15))
+        logout_btn.setObjectName("ghostBtn")
+        logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        logout_btn.clicked.connect(self.handle_logout)
+        sb_layout.addWidget(logout_btn)
+
+        root.addWidget(sidebar)
+
+        # --- RIGHT CONTENT STACK ---
+        self.stack = QStackedWidget()
+        self.stack.setStyleSheet(f"QStackedWidget {{ background-color: {BG_BASE}; }}")
+
+        self.home_view = self._build_home_view()
+        self.chat_view = self._build_chat_view()
+        self.friends_view = self._build_friends_view()
+        self.profile_view = self._build_profile_view()
+
+        self.stack.addWidget(self.home_view)
+        self.stack.addWidget(self.chat_view)
+        self.stack.addWidget(self.friends_view)
+        self.stack.addWidget(self.profile_view)
+        root.addWidget(self.stack)
+
+        self.refresh_rooms_sidebar()
+        self.refresh_friends_ui()
+        self.show_home_view()
+
+        self.receiver = ReceiverThread(self.ws)
+        self.receiver.message_received.connect(self.on_ws_message)
+        self.receiver.connection_lost.connect(self.on_ws_lost)
+        self.receiver.start()
+        self._sync_rooms_with_server()
+        self._members_timer = QTimer(self)
+        self._members_timer.timeout.connect(self._periodic_members_refresh)
+        self._members_timer.start(20000)
+
+    # --- Persistence ---
+
+    def save_profile(self):
+        self.profile["display_name"] = self.display_name
+        self.profile["status_note"] = self.status_note
+        self.profile["avatar_color"] = self.avatar_color
+        self.profile["avatar_b64"] = self.avatar_b64
+        self.profile["bio"] = self.bio_text
+        self.profile["banner_color"] = self.banner_color
+        self.profile["banner_kind"] = self.banner_kind
+        self.profile["banner_b64"] = self.banner_b64
+        self.profile["gradient"] = self.gradient_cfg
+        self.profile["peer_profiles"] = self.peer_profiles
+        self.profile["rooms"] = self.rooms
+        self.profile["room_avatars"] = self.room_avatars
+        self.profile["friends"] = self.friends
+        self.profile["outgoing_requests"] = self.outgoing_requests
+        self.profile["incoming_requests"] = self.incoming_requests
+        try:
+            save_json(self.profile_file, self.profile)
+            if hasattr(self, "peer_avatars_file") and isinstance(getattr(self, "peer_avatars", None), dict):
+                save_json(self.peer_avatars_file, self.peer_avatars)
+        except OSError:
+            pass
+
+    def _get_peer_appearance(self, username, fallback_disp=None, fallback_color=None, fallback_b64=None):
+        u_cf = (username or "").strip().casefold()
+        if u_cf == self.username.casefold():
+            return self.display_name, self.avatar_color, self.avatar_b64
+        prof = self.peer_profiles.get(u_cf) if isinstance(self.peer_profiles, dict) else None
+        if not isinstance(prof, dict):
+            prof = {}
+        disp = (
+            prof.get("display_name")
+            if isinstance(prof.get("display_name"), str) and prof.get("display_name").strip()
+            else (fallback_disp or username)
+        )
+        color = (
+            prof.get("avatar_color")
+            if isinstance(prof.get("avatar_color"), str) and prof.get("avatar_color").strip()
+            else fallback_color
+        )
+        b64 = (
+            prof.get("avatar_b64")
+            if isinstance(prof.get("avatar_b64"), str) and prof.get("avatar_b64").strip()
+            else (self.peer_avatars.get(u_cf) or fallback_b64)
+        )
+        return disp, color, b64
+
+    def _ensure_peer_profile(self, username):
+        """Cere profilul de la server daca nu avem (inca) avatarul acestui user."""
+        u_cf = (username or "").strip().casefold()
+        if not u_cf or u_cf == self.username.casefold():
+            return
+        prof = self.peer_profiles.get(u_cf) if isinstance(self.peer_profiles, dict) else None
+        if isinstance(prof, dict) and prof.get("avatar_b64"):
+            return
+        try:
+            self.ws.send(json.dumps({"type": "get_profile", "username": username}))
+        except Exception:
+            pass
+
+    def room_history_file(self, code):
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", code)
+        return DATA_DIR / f"room_{self.username.casefold()}_{safe}.json"
+
+    # --- View 0: Workspace and Rooms ---
+
+    def _build_home_view(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(44, 38, 44, 38)
+        layout.setSpacing(22)
+
+        banner = QFrame()
+        banner.setObjectName("welcomeBanner")
+        banner.setStyleSheet(
+            "QFrame#welcomeBanner { background: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
+            " stop:0 rgba(94,106,210,0.34), stop:1 rgba(14,165,233,0.08));"
+            " border: 1px solid rgba(94,106,210,0.40); border-radius: 18px; }"
+        )
+        b_lay = QHBoxLayout(banner)
+        b_lay.setContentsMargins(26, 22, 26, 22)
+        b_lay.setSpacing(18)
+        self.home_avatar_holder = QHBoxLayout()
+        self.home_avatar_holder.setContentsMargins(0, 0, 0, 0)
+        self.home_avatar = make_avatar(
+            self.display_name, 58, custom_color=self.avatar_color, avatar_b64=self.avatar_b64
+        )
+        self.home_avatar_holder.addWidget(self.home_avatar)
+        b_lay.addLayout(self.home_avatar_holder)
+        self.home_greeting_lbl = make_label("Welcome back", TEXT_PRIMARY, weight=800, size=26)
+        b_lay.addWidget(self.home_greeting_lbl, 1)
+        layout.addWidget(banner)
+
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(14)
+        self.home_stat_labels = {}
+        for key, title in (("rooms", "Rooms"), ("friends", "Friends"), ("requests", "Requests"), ("online", "Online")):
+            tile = QFrame()
+            tile.setObjectName("subCard")
+            t_lay = QVBoxLayout(tile)
+            t_lay.setContentsMargins(18, 14, 18, 14)
+            t_lay.setSpacing(2)
+            val = make_label("0", TEXT_PRIMARY, weight=800, size=24)
+            t_lay.addWidget(val)
+            t_lay.addWidget(make_label(title.upper(), TEXT_MUTED, weight=700, size=10, spacing=0.9))
+            self.home_stat_labels[key] = val
+            stats_row.addWidget(tile, 1)
+        layout.addLayout(stats_row)
+
+        self.home_jump_wrap = QWidget()
+        jw = QVBoxLayout(self.home_jump_wrap)
+        jw.setContentsMargins(0, 0, 0, 0)
+        jw.setSpacing(8)
+        self.home_jump_row = QHBoxLayout()
+        self.home_jump_row.setSpacing(10)
+        jw.addLayout(self.home_jump_row)
+        layout.addWidget(self.home_jump_wrap)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(22)
+
+        create_card = make_card()
+        c_lay = QVBoxLayout(create_card)
+        c_lay.setContentsMargins(24, 22, 24, 24)
+        c_lay.setSpacing(12)
+
+        c_head = QHBoxLayout()
+        c_head.setSpacing(12)
+        c_icon = QLabel()
+        c_icon.setFixedSize(38, 38)
+        c_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        c_icon.setPixmap(make_vector_icon("plus", ACCENT_HOVER, 18).pixmap(18, 18))
+        c_icon.setStyleSheet(
+            f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.30); border-radius: 10px;"
+        )
+        c_head.addWidget(c_icon)
+        c_head.addWidget(make_label("Create room", TEXT_PRIMARY, weight=700, size=17), 1)
+        c_lay.addLayout(c_head)
+        c_lay.addSpacing(4)
+
+        self.new_room_name_input = QLineEdit()
+        self.new_room_name_input.setPlaceholderText("Room name")
+        self.new_room_name_input.returnPressed.connect(self.create_new_room)
+        c_lay.addWidget(self.new_room_name_input)
+
+        c_lay.addStretch()
+        create_btn = QPushButton("Create room")
+        create_btn.setObjectName("primaryBtn")
+        create_btn.setMinimumHeight(40)
+        create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        create_btn.clicked.connect(self.create_new_room)
+        c_lay.addWidget(create_btn)
+
+        join_card = make_card()
+        j_lay = QVBoxLayout(join_card)
+        j_lay.setContentsMargins(24, 22, 24, 24)
+        j_lay.setSpacing(12)
+
+        j_head = QHBoxLayout()
+        j_head.setSpacing(12)
+        j_icon = QLabel()
+        j_icon.setFixedSize(38, 38)
+        j_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        j_icon.setPixmap(make_vector_icon("key", TEXT_PRIMARY, 18).pixmap(18, 18))
+        j_icon.setStyleSheet(
+            f"background-color: {BG_ELEVATED}; border: 1px solid {BORDER_STRONG}; border-radius: 10px;"
+        )
+        j_head.addWidget(j_icon)
+        j_head.addWidget(make_label("Join room", TEXT_PRIMARY, weight=700, size=17), 1)
+        j_lay.addLayout(j_head)
+        j_lay.addSpacing(4)
+
+        self.join_code_input = QLineEdit()
+        self.join_code_input.setPlaceholderText("Room code (A7K9-M2XQ)")
+        self.join_code_input.returnPressed.connect(self.join_room_by_code)
+        j_lay.addWidget(self.join_code_input)
+
+        self.join_alias_input = QLineEdit()
+        self.join_alias_input.setPlaceholderText("Custom name (optional)")
+        self.join_alias_input.returnPressed.connect(self.join_room_by_code)
+        j_lay.addWidget(self.join_alias_input)
+
+        j_lay.addStretch()
+        join_btn = QPushButton("Join room")
+        join_btn.setObjectName("secondaryBtn")
+        join_btn.setMinimumHeight(40)
+        join_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        join_btn.clicked.connect(self.join_room_by_code)
+        j_lay.addWidget(join_btn)
+
+        cards_row.addWidget(create_card, 1)
+        cards_row.addWidget(join_card, 1)
+        layout.addLayout(cards_row)
+        layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
+
+    def _refresh_home_overview(self):
+        """Salut, statistici si camerele recente pe ecranul principal."""
+        hour = datetime.now().hour
+        greet = "Good morning" if hour < 12 else ("Good afternoon" if hour < 18 else "Good evening")
+        self.home_greeting_lbl.setText(f"{greet}, {self.display_name}")
+        self.home_stat_labels["rooms"].setText(str(len(self.rooms)))
+        self.home_stat_labels["friends"].setText(str(len(self.friends)))
+        self.home_stat_labels["requests"].setText(str(len(self.incoming_requests)))
+        self.home_stat_labels["online"].setText(str(len(self.online_users)))
+        while self.home_jump_row.count():
+            item = self.home_jump_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        for room in self.rooms[:4]:
+            btn = QPushButton(f"  {room['name']}")
+            btn.setObjectName("secondaryBtn")
+            btn.setIcon(self._room_icon(room["code"], 18, TEXT_SECONDARY))
+            btn.setIconSize(QSize(18, 18))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(room["code"])
+            btn.clicked.connect(lambda _=False, c=room["code"]: self.open_room(c))
+            self.home_jump_row.addWidget(btn)
+        self.home_jump_row.addStretch()
+        self.home_jump_wrap.setVisible(bool(self.rooms))
+
+    def _switch_stack(self, index):
+        changed = self.stack.currentIndex() != index
+        self.stack.setCurrentIndex(index)
+        if changed:
+            fade_in_widget(self.stack.currentWidget(), 220)
+
+    def _update_empty_state(self):
+        try:
+            if not hasattr(self, "stack") or not hasattr(self, "empty_state"):
+                return
+            vp = self.scroll.viewport()
+            self.empty_state.setGeometry(0, 0, vp.width(), vp.height())
+            self.empty_state.setVisible(self.stack.currentIndex() == 1 and self.messages_layout.count() <= 1)
+        except RuntimeError:
+            pass
+
+    # --- View 1: Active Chat Room ---
+
+    def _build_chat_view(self):
+        self.pending_attachment = None
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        top_bar = QFrame()
+        top_bar.setObjectName("chatTop")
+        top_bar.setFixedHeight(62)
+        top_bar.setStyleSheet(
+            f"QFrame#chatTop {{ background-color: {BG_SURFACE}; border: none;"
+            f" border-bottom: 1px solid {BORDER_SUBTLE}; }}"
+        )
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(24, 0, 20, 0)
+        top_layout.setSpacing(12)
+
+        self.chat_room_icon = QLabel()
+        self.chat_room_icon.setFixedSize(34, 34)
+        self.chat_room_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.chat_room_icon.setPixmap(make_vector_icon("hash", ACCENT_HOVER, 17).pixmap(17, 17))
+        self.chat_room_icon.setStyleSheet(
+            f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.30); border-radius: 10px;"
+        )
+        self.chat_title_lbl = make_label("Chat Room", TEXT_PRIMARY, weight=700, size=16)
+        self.chat_code_pill = QLabel("—")
+        self.chat_code_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chat_code_pill.setToolTip("Copy code")
+        self.chat_code_pill.setStyleSheet(
+            f"background-color: {BG_ELEVATED}; color: {TEXT_SECONDARY};"
+            f" border: 1px solid {BORDER_STRONG}; border-radius: 11px;"
+            f" padding: 3px 11px; font-size: 11px; font-weight: 700; letter-spacing: 0.8px;"
+            f" font-family: 'Consolas', 'Cascadia Mono', monospace;"
+        )
+        self.chat_code_pill.mousePressEvent = self._on_code_pill_clicked
+
+        self.chat_room_icon.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chat_room_icon.setToolTip("Change room picture")
+        self.chat_room_icon.mousePressEvent = self._on_room_icon_clicked
+        top_layout.addWidget(self.chat_room_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_layout.addWidget(self.chat_title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_layout.addWidget(self.chat_code_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_layout.addStretch()
+
+        self.members_btn = QPushButton("  1 online")
+        self.members_btn.setIcon(make_vector_icon("users", TEXT_PRIMARY, 15))
+        self.members_btn.setIconSize(QSize(15, 15))
+        self.members_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.members_btn.setToolTip("Members")
+        self.members_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {BG_ELEVATED}; color: {TEXT_PRIMARY};"
+            f" border: 1px solid {BORDER_STRONG}; border-radius: 12px;"
+            f" padding: 7px 14px; font-weight: 600; font-size: 12px; }}"
+            f"QPushButton:hover {{ background-color: {BG_HOVER}; border: 1px solid {ACCENT}; }}"
+        )
+        self.members_btn.clicked.connect(self.toggle_room_members_popover)
+        top_layout.addWidget(self.members_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.ping_banner = QFrame()
+        self.ping_banner.setObjectName("pingBanner")
+        self.ping_banner.setVisible(False)
+        self.ping_banner.setStyleSheet(
+            "QFrame#pingBanner { background-color: rgba(245, 166, 35, 0.16);"
+            " border: none; border-bottom: 1px solid rgba(245, 166, 35, 0.48); }"
+        )
+        pb_l = QHBoxLayout(self.ping_banner)
+        pb_l.setContentsMargins(24, 7, 24, 7)
+        self.ping_banner_lbl = make_label("", "#ffd166", weight=700, size=12)
+        pb_l.addWidget(self.ping_banner_lbl, 1)
+        dismiss_ping_btn = QPushButton("Dismiss")
+        dismiss_ping_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dismiss_ping_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #ffd166; border: 1px solid rgba(245,166,35,0.4);"
+            " border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(245,166,35,0.2); }"
+        )
+        dismiss_ping_btn.clicked.connect(lambda: self.ping_banner.setVisible(False))
+        pb_l.addWidget(dismiss_ping_btn)
+
+        layout.addWidget(top_bar)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.msg_container = QWidget()
+        self.msg_container.setStyleSheet(f"background-color: {BG_BASE};")
+        self.messages_layout = QVBoxLayout(self.msg_container)
+        self.messages_layout.setContentsMargins(14, 16, 14, 12)
+        self.messages_layout.setSpacing(2)
+        self.messages_layout.addStretch()
+        self.scroll.setWidget(self.msg_container)
+
+        self.empty_state = QFrame(self.scroll.viewport())
+        self.empty_state.setStyleSheet("QFrame { background: transparent; border: none; }")
+        es_lay = QVBoxLayout(self.empty_state)
+        es_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        es_lay.setSpacing(10)
+        es_icon = QLabel()
+        es_icon.setFixedSize(60, 60)
+        es_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        es_icon.setPixmap(make_vector_icon("hash", ACCENT_HOVER, 26).pixmap(26, 26))
+        es_icon.setStyleSheet(
+            f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.30); border-radius: 30px;"
+        )
+        es_row = QHBoxLayout()
+        es_row.addStretch()
+        es_row.addWidget(es_icon)
+        es_row.addStretch()
+        es_lay.addLayout(es_row)
+        es_title = make_label("No messages yet", TEXT_SECONDARY, weight=600, size=14)
+        es_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        es_lay.addWidget(es_title)
+        self.empty_state.hide()
+        self._empty_timer = QTimer(self)
+        self._empty_timer.setInterval(300)
+        self._empty_timer.timeout.connect(self._update_empty_state)
+        self._empty_timer.start()
+
+        layout.addWidget(self.ping_banner)
+        bar = self.scroll.verticalScrollBar()
+        bar.rangeChanged.connect(lambda _min, maximum: bar.setValue(maximum))
+        layout.addWidget(self.scroll)
+
+        self.attachment_bar = QFrame()
+        self.attachment_bar.setObjectName("subCard")
+        self.attachment_bar.setVisible(False)
+        ab_lay = QHBoxLayout(self.attachment_bar)
+        ab_lay.setContentsMargins(12, 8, 12, 8)
+        ab_lay.setSpacing(10)
+        self.attachment_badge = make_badge("PHOTO")
+        self.attachment_name_lbl = make_label("", TEXT_PRIMARY, weight=600, size=12)
+        clear_att_btn = QPushButton("Remove")
+        clear_att_btn.setObjectName("dangerBtn")
+        clear_att_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_att_btn.clicked.connect(self._clear_pending_attachment)
+        ab_lay.addWidget(self.attachment_badge)
+        ab_lay.addWidget(self.attachment_name_lbl, 1)
+        ab_lay.addWidget(clear_att_btn)
+
+        att_wrap = QHBoxLayout()
+        att_wrap.setContentsMargins(24, 0, 24, 6)
+        att_wrap.addWidget(self.attachment_bar)
+        layout.addLayout(att_wrap)
+
+        self.mention_suggest_bar = QFrame()
+        self.mention_suggest_bar.setObjectName("mentionBar")
+        self.mention_suggest_bar.setVisible(False)
+        self.mention_suggest_bar.setStyleSheet(
+            f"QFrame#mentionBar {{ background-color: {BG_BASE}; border: none; }}"
+        )
+        self.mention_suggest_lay = QHBoxLayout(self.mention_suggest_bar)
+        self.mention_suggest_lay.setContentsMargins(24, 4, 24, 2)
+        self.mention_suggest_lay.setSpacing(6)
+        layout.addWidget(self.mention_suggest_bar)
+
+        composer_wrap = QFrame()
+        composer_wrap.setObjectName("composerWrap")
+        composer_wrap.setStyleSheet("QFrame#composerWrap { background: transparent; border: none; }")
+        cw_lay = QVBoxLayout(composer_wrap)
+        cw_lay.setContentsMargins(24, 6, 24, 20)
+
+        composer = QFrame()
+        composer.setObjectName("composer")
+        in_layout = QHBoxLayout(composer)
+        in_layout.setContentsMargins(10, 8, 10, 8)
+        in_layout.setSpacing(8)
+
+        self.photo_btn = QPushButton()
+        self.photo_btn.setObjectName("composerIcon")
+        self.photo_btn.setFixedSize(44, 44)
+        self.photo_btn.setIcon(make_vector_icon("photo", TEXT_PRIMARY, 24))
+        self.photo_btn.setIconSize(QSize(24, 24))
+        self.photo_btn.setToolTip("Photo")
+        self.photo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.photo_btn.clicked.connect(self.choose_chat_photo)
+
+        self.mention_quick_btn = QPushButton("@")
+        self.mention_quick_btn.setObjectName("composerIcon")
+        self.mention_quick_btn.setFixedSize(44, 44)
+        self.mention_quick_btn.setToolTip("Mention")
+        self.mention_quick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mention_quick_btn.setStyleSheet("font-weight: 800; font-size: 22px;")
+        self.mention_quick_btn.clicked.connect(self._open_quick_mention_menu)
+
+        self.msg_input = QLineEdit()
+        self.msg_input.setObjectName("composerInput")
+        self.msg_input.setPlaceholderText("Message")
+        self.msg_input.setMinimumHeight(44)
+        self.msg_input.textChanged.connect(self._on_msg_input_changed)
+        self.msg_input.returnPressed.connect(self.send_message)
+
+        self.send_btn = QPushButton()
+        self.send_btn.setObjectName("sendBtn")
+        self.send_btn.setFixedSize(44, 44)
+        self.send_btn.setIcon(make_vector_icon("send", "#ffffff", 22))
+        self.send_btn.setIconSize(QSize(22, 22))
+        self.send_btn.setToolTip("Send")
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.clicked.connect(self.send_message)
+
+        in_layout.addWidget(self.photo_btn)
+        in_layout.addWidget(self.mention_quick_btn)
+        in_layout.addWidget(self.msg_input, 1)
+        in_layout.addWidget(self.send_btn)
+        cw_lay.addWidget(composer)
+        layout.addWidget(composer_wrap)
+        return page
+
+    # --- View 2: Friends and Requests ---
+
+    def _build_friends_view(self):
+        page = QWidget()
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+
+        content = QWidget()
+        content.setStyleSheet(f"background-color: {BG_BASE};")
+        scroll.setWidget(content)
+
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(44, 36, 44, 36)
+        layout.setSpacing(22)
+
+        layout.addWidget(make_label("Friends", TEXT_PRIMARY, weight=800, size=26))
+
+        search_card = make_card()
+        s_layout = QVBoxLayout(search_card)
+        s_layout.setContentsMargins(22, 18, 22, 18)
+        s_layout.setSpacing(10)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.friend_search_input = QLineEdit()
+        self.friend_search_input.setPlaceholderText("Add a friend by username")
+        self.friend_search_input.returnPressed.connect(self.search_and_request_friend)
+
+        add_friend_btn = QPushButton("  Add")
+        add_friend_btn.setIcon(make_vector_icon("plus", "#ffffff", 15))
+        add_friend_btn.setObjectName("primaryBtn")
+        add_friend_btn.setMinimumWidth(96)
+        add_friend_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_friend_btn.clicked.connect(self.search_and_request_friend)
+
+        row.addWidget(self.friend_search_input)
+        row.addWidget(add_friend_btn)
+        s_layout.addLayout(row)
+
+        self.friend_search_status = make_label("", TEXT_SECONDARY, size=12)
+        s_layout.addWidget(self.friend_search_status)
+        layout.addWidget(search_card)
+
+        lower_row = QHBoxLayout()
+        lower_row.setSpacing(20)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(18)
+
+        inc_card = make_card()
+        inc_lay = QVBoxLayout(inc_card)
+        inc_lay.setContentsMargins(22, 20, 22, 20)
+        inc_lay.setSpacing(12)
+        inc_hdr = QHBoxLayout()
+        inc_hdr.addWidget(make_label("Requests", TEXT_PRIMARY, weight=700, size=15))
+        inc_hdr.addStretch()
+        self.incoming_badge = make_badge("0")
+        inc_hdr.addWidget(self.incoming_badge)
+        inc_lay.addLayout(inc_hdr)
+        self.incoming_list_layout = QVBoxLayout()
+        self.incoming_list_layout.setSpacing(8)
+        inc_lay.addLayout(self.incoming_list_layout)
+        inc_lay.addStretch()
+
+        sent_card = make_card()
+        sent_lay = QVBoxLayout(sent_card)
+        sent_lay.setContentsMargins(22, 20, 22, 20)
+        sent_lay.setSpacing(12)
+        sent_hdr = QHBoxLayout()
+        sent_hdr.addWidget(make_label("Sent", TEXT_PRIMARY, weight=700, size=15))
+        sent_hdr.addStretch()
+        self.outgoing_badge = make_badge("0")
+        sent_hdr.addWidget(self.outgoing_badge)
+        sent_lay.addLayout(sent_hdr)
+        self.outgoing_list_layout = QVBoxLayout()
+        self.outgoing_list_layout.setSpacing(8)
+        sent_lay.addLayout(self.outgoing_list_layout)
+        sent_lay.addStretch()
+
+        left_col.addWidget(inc_card)
+        left_col.addWidget(sent_card)
+
+        fr_card = make_card()
+        fr_lay = QVBoxLayout(fr_card)
+        fr_lay.setContentsMargins(22, 20, 22, 20)
+        fr_lay.setSpacing(12)
+        fr_hdr = QHBoxLayout()
+        fr_hdr.addWidget(make_label("Contacts", TEXT_PRIMARY, weight=700, size=15))
+        fr_hdr.addStretch()
+        self.friends_count_badge = make_badge("0")
+        fr_hdr.addWidget(self.friends_count_badge)
+        fr_lay.addLayout(fr_hdr)
+
+        self.friends_filter_input = QLineEdit()
+        self.friends_filter_input.setPlaceholderText("Search")
+        self.friends_filter_input.textChanged.connect(self.refresh_friends_ui)
+        fr_lay.addWidget(self.friends_filter_input)
+
+        self.friends_list_layout = QVBoxLayout()
+        self.friends_list_layout.setSpacing(8)
+        fr_lay.addLayout(self.friends_list_layout)
+        fr_lay.addStretch()
+
+        lower_row.addLayout(left_col, 42)
+        lower_row.addWidget(fr_card, 58)
+        layout.addLayout(lower_row)
+        layout.addStretch()
+        return page
+
+    # --- View 3: Polished Profile Customization ---
+
+    def _build_profile_view(self):
+        page = QWidget()
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+
+        content = QWidget()
+        content.setStyleSheet(f"background-color: {BG_BASE};")
+        scroll.setWidget(content)
+
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(36, 30, 36, 34)
+        layout.setSpacing(20)
+
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(4)
+        hdr_col.addWidget(make_label("Profile", TEXT_PRIMARY, weight=800, size=26))
+        layout.addLayout(hdr_col)
+
+        main_row = QHBoxLayout()
+        main_row.setSpacing(24)
+        main_row.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        edit_card = make_card()
+        e_lay = QVBoxLayout(edit_card)
+        e_lay.setContentsMargins(24, 24, 24, 24)
+        e_lay.setSpacing(16)
+
+        e_lay.addWidget(make_label("IDENTITY", ACCENT_HOVER, weight=700, size=10, spacing=0.9))
+
+        pic_box = QFrame()
+        pic_box.setObjectName("subCard")
+        pic_lay = QHBoxLayout(pic_box)
+        pic_lay.setContentsMargins(14, 12, 14, 12)
+        pic_lay.setSpacing(14)
+
+        self.edit_avatar_preview = make_avatar(
+            self.display_name, 56, custom_color=self.avatar_color, avatar_b64=self.avatar_b64
+        )
+        pic_lay.addWidget(self.edit_avatar_preview)
+
+        pic_info = QVBoxLayout()
+        pic_info.setSpacing(4)
+        pic_info.addWidget(make_label("Profile Picture", TEXT_PRIMARY, weight=600, size=14))
+
+        pic_btns = QHBoxLayout()
+        pic_btns.setSpacing(8)
+        pic_btns.setContentsMargins(0, 4, 0, 0)
+
+        upload_btn = QPushButton("  Upload Photo")
+        upload_btn.setIcon(make_vector_icon("photo", TEXT_PRIMARY, 14))
+        upload_btn.setObjectName("secondaryBtn")
+        upload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        upload_btn.clicked.connect(self.choose_profile_photo)
+
+        self.remove_photo_btn = QPushButton("Remove")
+        self.remove_photo_btn.setObjectName("dangerBtn")
+        self.remove_photo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove_photo_btn.setVisible(bool(self.avatar_b64))
+        self.remove_photo_btn.clicked.connect(self.remove_profile_photo)
+
+        pic_btns.addWidget(upload_btn)
+        pic_btns.addWidget(self.remove_photo_btn)
+        pic_btns.addStretch()
+        pic_info.addLayout(pic_btns)
+        pic_lay.addLayout(pic_info, 1)
+        e_lay.addWidget(pic_box)
+
+        name_grid = QHBoxLayout()
+        name_grid.setSpacing(14)
+
+        dn_col = QVBoxLayout()
+        dn_col.setSpacing(6)
+        dn_col.addWidget(make_label("DISPLAY NAME", TEXT_MUTED, weight=700, size=10, spacing=0.8))
+        self.display_name_input = QLineEdit()
+        self.display_name_input.setPlaceholderText("e.g. Denis")
+        self.display_name_input.setText(self.display_name)
+        self.display_name_input.setMaxLength(32)
+        self.display_name_input.textChanged.connect(self._sync_profile_preview)
+        dn_col.addWidget(self.display_name_input)
+
+        col_col = QVBoxLayout()
+        col_col.setSpacing(6)
+        col_col.addWidget(make_label("COLOR", TEXT_MUTED, weight=700, size=10, spacing=0.8))
+        swatches_row = QHBoxLayout()
+        swatches_row.setSpacing(8)
+        swatches_row.setContentsMargins(0, 4, 0, 4)
+        self._color_buttons = []
+        for hex_color in AVATAR_COLORS:
+            btn = QPushButton()
+            btn.setFixedSize(28, 28)
+            btn.setCheckable(True)
+            btn.setChecked(hex_color == self.avatar_color)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("hex_color", hex_color)
+            btn.clicked.connect(lambda _=False, c=hex_color: self._select_avatar_color(c))
+            self._color_buttons.append(btn)
+            swatches_row.addWidget(btn)
+        swatches_row.addStretch()
+        col_col.addLayout(swatches_row)
+
+        name_grid.addLayout(dn_col, 1)
+        name_grid.addLayout(col_col, 1)
+        e_lay.addLayout(name_grid)
+        self._refresh_color_swatches()
+
+        sep1 = QFrame()
+        sep1.setFixedHeight(1)
+        sep1.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        e_lay.addWidget(sep1)
+
+        e_lay.addWidget(make_label("STATUS", ACCENT_HOVER, weight=700, size=10, spacing=0.9))
+
+        self.status_note_input = QLineEdit()
+        self.status_note_input.setPlaceholderText("Status")
+        self.status_note_input.setText(self.status_note)
+        self.status_note_input.setMaxLength(80)
+        self.status_note_input.textChanged.connect(self._sync_profile_preview)
+        e_lay.addWidget(self.status_note_input)
+
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        for preset in QUICK_STATUSES:
+            chip = QPushButton(preset)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setStyleSheet(
+                f"QPushButton {{ background-color: {BG_BASE}; color: {TEXT_SECONDARY};"
+                f" border: 1px solid {BORDER_SUBTLE}; border-radius: 6px;"
+                f" padding: 4px 10px; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {BG_ELEVATED}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_STRONG}; }}"
+            )
+            chip.clicked.connect(lambda _=False, s=preset: self._apply_quick_status(s))
+            chips_row.addWidget(chip)
+        chips_row.addStretch()
+        e_lay.addLayout(chips_row)
+
+        e_lay.addWidget(make_label("BIO", TEXT_MUTED, weight=700, size=10, spacing=0.8))
+        self.bio_input = QLineEdit()
+        self.bio_input.setPlaceholderText("Short bio")
+        self.bio_input.setText(self.bio_text)
+        self.bio_input.setMaxLength(160)
+        self.bio_input.textChanged.connect(self._sync_profile_preview)
+        e_lay.addWidget(self.bio_input)
+
+        sep2 = QFrame()
+        sep2.setFixedHeight(1)
+        sep2.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        e_lay.addWidget(sep2)
+
+        e_lay.addWidget(make_label("BANNER & THEME", ACCENT_HOVER, weight=700, size=10, spacing=0.9))
+
+        e_lay.addWidget(make_label("Banner", TEXT_SECONDARY, weight=600, size=12))
+        ban_btns = QHBoxLayout()
+        ban_btns.setSpacing(8)
+
+        ban_img_btn = QPushButton("Upload Image")
+        ban_img_btn.setObjectName("secondaryBtn")
+        ban_img_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ban_img_btn.clicked.connect(lambda: self.choose_profile_banner(gif_only=False))
+
+        ban_gif_btn = QPushButton("Upload GIF")
+        ban_gif_btn.setObjectName("secondaryBtn")
+        ban_gif_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ban_gif_btn.clicked.connect(lambda: self.choose_profile_banner(gif_only=True))
+
+        ban_clr_btn = QPushButton("Reset Banner")
+        ban_clr_btn.setObjectName("ghostBtn")
+        ban_clr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ban_clr_btn.clicked.connect(self.reset_profile_banner)
+
+        ban_btns.addWidget(ban_img_btn)
+        ban_btns.addWidget(ban_gif_btn)
+        ban_btns.addWidget(ban_clr_btn)
+        ban_btns.addStretch()
+        e_lay.addLayout(ban_btns)
+
+        self.banner_info_lbl = make_label(f"Banner mode: {self.banner_kind}", TEXT_MUTED, size=11)
+        self.banner_info_lbl.hide()
+
+        e_lay.addWidget(make_label("Gradient", TEXT_SECONDARY, weight=600, size=12))
+        grad_row = QHBoxLayout()
+        grad_row.setSpacing(8)
+        self._grad_mode_btns = {}
+        mode_labels = {"none": "Off", "static": "Static", "animated": "Animated"}
+        for gm in GRADIENT_MODES:
+            gb = QPushButton(mode_labels.get(gm, gm.capitalize()))
+            gb.setCheckable(True)
+            gb.setCursor(Qt.CursorShape.PointingHandCursor)
+            gb.clicked.connect(lambda _=False, m=gm: self._set_gradient_mode(m))
+            self._grad_mode_btns[gm] = gb
+            grad_row.addWidget(gb)
+        grad_row.addStretch()
+        e_lay.addLayout(grad_row)
+
+        e_lay.addWidget(make_label("Effect", TEXT_SECONDARY, weight=600, size=12))
+        eff_row = QHBoxLayout()
+        eff_row.setSpacing(8)
+        self._grad_effect_btns = {}
+        for ge in GRADIENT_EFFECTS:
+            eb = QPushButton(ge.capitalize())
+            eb.setCheckable(True)
+            eb.setCursor(Qt.CursorShape.PointingHandCursor)
+            eb.clicked.connect(lambda _=False, ef=ge: self._set_gradient_effect(ef))
+            self._grad_effect_btns[ge] = eb
+            eff_row.addWidget(eb)
+        eff_row.addStretch()
+        e_lay.addLayout(eff_row)
+
+        e_lay.addWidget(make_label("Colors", TEXT_SECONDARY, weight=600, size=12))
+        palettes = [
+            ("Indigo Sky", ["#5e6ad2", "#0ea5e9", "#a855f7"]),
+            ("Sunset Ember", ["#f97316", "#ec4899", "#eab308"]),
+            ("Emerald Cyan", ["#10b981", "#06b6d4", "#3b82f6"]),
+            ("Rose Violet", ["#e11d48", "#9333ea", "#f43f5e"]),
+        ]
+        pal_row = QHBoxLayout()
+        pal_row.setSpacing(6)
+        for p_name, p_cols in palettes:
+            pb = QPushButton(p_name)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setStyleSheet(
+                f"QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {p_cols[0]}, stop:0.5 {p_cols[2]}, stop:1 {p_cols[1]});"
+                f" color: #ffffff; border: 1px solid {BORDER_STRONG}; border-radius: 6px;"
+                f" padding: 5px 9px; font-size: 11px; font-weight: 700; }}"
+                f"QPushButton:hover {{ border: 1px solid #ffffff; }}"
+            )
+            pb.clicked.connect(lambda _=False, cols=list(p_cols): self._apply_gradient_palette(cols))
+            pal_row.addWidget(pb)
+        pal_row.addStretch()
+        e_lay.addLayout(pal_row)
+
+        gcol_row = QHBoxLayout()
+        gcol_row.setSpacing(8)
+        self._grad_color_btns = []
+        for idx in range(3):
+            col_hex = self.gradient_cfg["colors"][idx] if idx < len(self.gradient_cfg["colors"]) else "#5e6ad2"
+            cb = QPushButton(f"Stop {idx + 1}")
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.setStyleSheet(
+                f"background-color: {col_hex}; color: #ffffff; border: 1px solid {BORDER_STRONG};"
+                f" border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 600;"
+            )
+            cb.clicked.connect(lambda _=False, i=idx: self._pick_gradient_color(i))
+            self._grad_color_btns.append(cb)
+            gcol_row.addWidget(cb)
+        gcol_row.addStretch()
+        e_lay.addLayout(gcol_row)
+        self._refresh_gradient_controls_ui()
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+
+        save_btn = QPushButton("Save")
+        save_btn.setObjectName("primaryBtn")
+        save_btn.setMinimumHeight(40)
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.clicked.connect(self.save_profile_customizations)
+
+        reset_btn = QPushButton("Reset")
+        reset_btn.setObjectName("ghostBtn")
+        reset_btn.setMinimumHeight(40)
+        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_btn.clicked.connect(self.reset_profile_customizations)
+
+        btn_row.addWidget(save_btn, 2)
+        btn_row.addWidget(reset_btn, 1)
+        e_lay.addLayout(btn_row)
+
+        self.profile_save_status = make_label("", SUCCESS, size=12)
+        e_lay.addWidget(self.profile_save_status)
+
+        preview_col = QVBoxLayout()
+        preview_col.setSpacing(10)
+        preview_col.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        preview_card = make_card()
+        preview_card.setFixedWidth(360)
+        p_lay = QVBoxLayout(preview_card)
+        p_lay.setContentsMargins(20, 20, 20, 20)
+        p_lay.setSpacing(12)
+
+        hdr_prev = QHBoxLayout()
+        hdr_prev.addWidget(make_label("PREVIEW", ACCENT_HOVER, weight=700, size=10, spacing=0.9))
+        hdr_prev.addStretch()
+        p_lay.addLayout(hdr_prev)
+
+        prev_banner_h = 104
+        prev_ring_size = 70
+        prev_av_top_y = prev_banner_h - (prev_ring_size // 2)
+        self.preview_unified_card = UnifiedProfileCardFrame(
+            banner_height=prev_banner_h,
+            banner_color=self.banner_color,
+            banner_kind=self.banner_kind,
+            banner_b64=self.banner_b64,
+            accent_color=self.avatar_color,
+            gradient_cfg=self.gradient_cfg,
+            radius=16,
+            parent=preview_card,
+        )
+        dcb_lay = QVBoxLayout(self.preview_unified_card)
+        dcb_lay.setContentsMargins(16, prev_av_top_y + prev_ring_size + 10, 16, 16)
+        dcb_lay.setSpacing(10)
+
+        top_badge_row = QHBoxLayout()
+        top_badge_row.setContentsMargins(0, 0, 0, 0)
+        top_badge_row.addStretch()
+        top_badge_row.addWidget(
+            make_badge("ONLINE", "rgba(46, 160, 67, 0.18)", SUCCESS, "rgba(46, 160, 67, 0.45)")
+        )
+        dcb_lay.addLayout(top_badge_row)
+
+        self.preview_avatar_wrap = QFrame(self.preview_unified_card)
+        self.preview_avatar_wrap.setFixedSize(prev_ring_size, prev_ring_size)
+        self.preview_avatar_wrap.move(18, prev_av_top_y)
+        self.preview_avatar_wrap.setStyleSheet(
+            f"background-color: {BG_SURFACE}; border: none; border-radius: {prev_ring_size // 2}px;"
+        )
+        paw_lay = QHBoxLayout(self.preview_avatar_wrap)
+        paw_lay.setContentsMargins(3, 3, 3, 3)
+        paw_lay.setSpacing(0)
+        self.preview_avatar = make_avatar(
+            self.display_name, 64, custom_color=self.avatar_color, avatar_b64=self.avatar_b64
+        )
+        paw_lay.addWidget(self.preview_avatar, 0, Qt.AlignmentFlag.AlignCenter)
+        self.preview_avatar_wrap.raise_()
+
+        inner_box = QFrame()
+        inner_box.setStyleSheet(
+            f"QFrame {{ background-color: rgba(11, 13, 17, 0.84); border: 1px solid {BORDER_STRONG}; border-radius: 12px; }}"
+        )
+        ib_lay = QVBoxLayout(inner_box)
+        ib_lay.setContentsMargins(14, 12, 14, 14)
+        ib_lay.setSpacing(8)
+
+        id_col = QVBoxLayout()
+        id_col.setSpacing(2)
+        self.preview_display_lbl = make_label(self.display_name, self.avatar_color or TEXT_PRIMARY, weight=700, size=18)
+        self.preview_handle_lbl = make_label(f"@{self.username}", TEXT_MUTED, weight=500, size=12)
+        id_col.addWidget(self.preview_display_lbl)
+        id_col.addWidget(self.preview_handle_lbl)
+        ib_lay.addLayout(id_col)
+
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(f"background-color: {BORDER_SUBTLE}; border: none;")
+        ib_lay.addWidget(divider)
+
+        ib_lay.addWidget(make_label("STATUS NOTE", TEXT_MUTED, weight=700, size=9, spacing=0.9))
+        self.preview_status_lbl = make_label(
+            self.status_note or "No status set",
+            TEXT_PRIMARY if self.status_note else TEXT_MUTED,
+            size=12,
+        )
+        self.preview_status_lbl.setWordWrap(True)
+        ib_lay.addWidget(self.preview_status_lbl)
+
+        ib_lay.addSpacing(2)
+        ib_lay.addWidget(make_label("ABOUT ME", TEXT_MUTED, weight=700, size=9, spacing=0.9))
+        self.preview_bio_lbl = make_label(
+            self.bio_text or "No bio",
+            TEXT_SECONDARY if self.bio_text else TEXT_MUTED,
+            size=12,
+        )
+        self.preview_bio_lbl.setWordWrap(True)
+        ib_lay.addWidget(self.preview_bio_lbl)
+
+        dcb_lay.addWidget(inner_box)
+        p_lay.addWidget(self.preview_unified_card)
+        preview_col.addWidget(preview_card)
+
+        main_row.addWidget(edit_card, 1)
+        main_row.addLayout(preview_col)
+        layout.addLayout(main_row)
+        layout.addStretch()
+        return page
+
+    def _replace_avatar_widget(self, old_widget, size):
+        parent_lay = old_widget.parentWidget().layout()
+        idx = parent_lay.indexOf(old_widget)
+        parent_lay.removeWidget(old_widget)
+        old_widget.deleteLater()
+        typed_name = (
+            self.display_name_input.text().strip() or self.username
+            if hasattr(self, "display_name_input")
+            else self.display_name
+        )
+        new_av = make_avatar(typed_name, size, custom_color=self.avatar_color, avatar_b64=self.avatar_b64)
+        parent_lay.insertWidget(idx, new_av)
+        return new_av
+
+    def choose_profile_photo(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Profile Photo",
+            str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not file_path:
+            return
+        encoded = image_file_to_b64(file_path, max_px=256)
+        if not encoded:
+            QMessageBox.warning(self, "Invalid Image", "Could not load the selected image file.")
+            return
+        self.avatar_b64 = encoded
+        self.remove_photo_btn.setVisible(True)
+        self._sync_profile_preview()
+
+    def remove_profile_photo(self):
+        self.avatar_b64 = None
+        self.remove_photo_btn.setVisible(False)
+        self._sync_profile_preview()
+
+    def _apply_quick_status(self, text):
+        self.status_note_input.setText(text)
+        self._sync_profile_preview()
+
+    def _refresh_color_swatches(self):
+        for btn in self._color_buttons:
+            c = btn.property("hex_color")
+            selected = c == self.avatar_color
+            border = "2px solid #ffffff" if selected else "2px solid transparent"
+            btn.setChecked(selected)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {c}; border: {border}; border-radius: 14px; }}"
+            )
+
+    def _select_avatar_color(self, hex_color):
+        self.avatar_color = hex_color
+        self._refresh_color_swatches()
+        self._sync_profile_preview()
+
+    def _sync_profile_preview(self):
+        typed_name = self.display_name_input.text().strip() or self.username
+        typed_status = self.status_note_input.text().strip()
+        typed_bio = self.bio_input.text().strip() if hasattr(self, "bio_input") else self.bio_text
+
+        self.edit_avatar_preview = self._replace_avatar_widget(self.edit_avatar_preview, 56)
+        self.preview_avatar = self._replace_avatar_widget(self.preview_avatar, 64)
+
+        self._sync_banner_and_gradient_preview()
+        self.preview_display_lbl.setText(typed_name)
+        self.preview_display_lbl.setStyleSheet(
+            f"color: {self.avatar_color or TEXT_PRIMARY}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-weight: 700; font-size: 18px;"
+        )
+        self.preview_status_lbl.setText(typed_status if typed_status else "No status set")
+        self.preview_status_lbl.setStyleSheet(
+            f"color: {TEXT_PRIMARY if typed_status else TEXT_MUTED};"
+            f" background: transparent; border: none; padding: 0px; margin: 0px; font-size: 12px;"
+        )
+        if hasattr(self, "preview_bio_lbl"):
+            self.preview_bio_lbl.setText(typed_bio if typed_bio else "No bio")
+            self.preview_bio_lbl.setStyleSheet(
+                f"color: {TEXT_SECONDARY if typed_bio else TEXT_MUTED};"
+                f" background: transparent; border: none; padding: 0px; margin: 0px; font-size: 12px;"
+            )
+
+    def _refresh_user_in_room_history(
+        self, target_username, new_display_name, new_avatar_b64, only_mine=False, new_avatar_color=None
+    ):
+        target_cf = target_username.casefold()
+        for room in self.rooms:
+            if not isinstance(room, dict) or not room.get("code"):
+                continue
+            h_file = self.room_history_file(room["code"])
+            history = load_json(h_file, [])
+            if not isinstance(history, list):
+                continue
+            changed = False
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                entry_user = str(entry.get("username") or entry.get("name") or "")
+                entry_mine = bool(entry.get("is_mine", False))
+                if (only_mine and entry_mine) or (entry_user and entry_user.casefold() == target_cf):
+                    entry["avatar_b64"] = (
+                        new_avatar_b64 if (isinstance(new_avatar_b64, str) and new_avatar_b64.strip()) else None
+                    )
+                    if isinstance(new_avatar_color, str) and new_avatar_color.strip():
+                        entry["avatar_color"] = new_avatar_color.strip()
+                    if new_display_name:
+                        entry["display_name"] = new_display_name
+                        if entry_mine or entry_user.casefold() == self.username.casefold():
+                            entry["name"] = new_display_name
+                    changed = True
+            if changed:
+                try:
+                    save_json(h_file, history)
+                except OSError:
+                    pass
+
+    def _refresh_visible_messages_for_user(self, target_username, new_display_name, custom_color=None, new_avatar_b64=None, only_mine=False):
+        target_cf = target_username.casefold()
+        for i in range(self.messages_layout.count()):
+            item = self.messages_layout.itemAt(i)
+            w = item.widget() if item else None
+            if isinstance(w, MessageRow):
+                if (only_mine and w.is_mine) or (w.username and w.username.casefold() == target_cf):
+                    w.update_profile(
+                        display_name=new_display_name or w.username,
+                        custom_color=custom_color,
+                        avatar_b64=new_avatar_b64,
+                    )
+
+    def save_profile_customizations(self):
+        chosen_name = self.display_name_input.text().strip() or self.username
+        chosen_status = self.status_note_input.text().strip()
+        chosen_bio = self.bio_input.text().strip() if hasattr(self, "bio_input") else self.bio_text
+
+        self.display_name = chosen_name
+        self.status_note = chosen_status
+        self.bio_text = chosen_bio
+        self.profile["bio"] = self.bio_text
+        self.profile["banner_color"] = self.banner_color
+        self.profile["banner_kind"] = self.banner_kind
+        self.profile["banner_b64"] = self.banner_b64
+        self.profile["gradient"] = self.gradient_cfg
+        self.profile["peer_profiles"] = self.peer_profiles
+        self.save_profile()
+        try:
+            self.ws.send(json.dumps({
+                "type": "profile_update",
+                "display_name": self.display_name,
+                "status_note": self.status_note,
+                "bio": self.bio_text,
+                "avatar_color": self.avatar_color,
+                "avatar_b64": self.avatar_b64,
+                "banner_color": self.banner_color,
+                "banner_kind": self.banner_kind,
+                "banner_b64": self.banner_b64,
+                "gradient_mode": self.gradient_cfg.get("mode", "none"),
+                "gradient_effect": self.gradient_cfg.get("effect", "smooth"),
+                "gradient_colors": self.gradient_cfg.get("colors", DEFAULT_GRADIENT_COLORS),
+            }))
+        except Exception:
+            pass
+
+        self.sidebar_display_lbl.setText(self.display_name)
+        self.sidebar_avatar = self._replace_avatar_widget(self.sidebar_avatar, 38)
+
+        self._refresh_visible_messages_for_user(
+            target_username=self.username,
+            new_display_name=self.display_name,
+            custom_color=self.avatar_color,
+            new_avatar_b64=self.avatar_b64,
+            only_mine=True,
+        )
+        self._refresh_user_in_room_history(
+            target_username=self.username,
+            new_display_name=self.display_name,
+            new_avatar_b64=self.avatar_b64,
+            only_mine=True,
+        )
+
+        self.profile_save_status.setStyleSheet(f"color: {SUCCESS}; font-size: 12px;")
+        self.profile_save_status.setText("Saved")
+        QTimer.singleShot(2500, lambda: self.profile_save_status.setText(""))
+
+    def reset_profile_customizations(self):
+        self.display_name = self.username
+        self.status_note = "Available"
+        self.bio_text = ""
+        self.avatar_color = default_color_for(self.username)
+        self.avatar_b64 = None
+        self.banner_color = DEFAULT_BANNER_COLOR
+        self.banner_kind = "color"
+        self.banner_b64 = None
+        self.gradient_cfg = normalize_gradient_cfg(None)
+
+        self.display_name_input.setText(self.display_name)
+        self.status_note_input.setText(self.status_note)
+        if hasattr(self, "bio_input"):
+            self.bio_input.setText(self.bio_text)
+        self.remove_photo_btn.setVisible(False)
+        self._refresh_color_swatches()
+        self._refresh_gradient_controls_ui()
+        self._sync_profile_preview()
+        self.save_profile_customizations()
+
+    # --- Navigation & Room Logic ---
+
+    def _clear_nav_checks(self):
+        self.nav_home_btn.setChecked(False)
+        self.nav_friends_btn.setChecked(False)
+        self.customize_icon_btn.setChecked(False)
+
+    def show_home_view(self):
+        self.active_room_code = None
+        self.rooms_list.clearSelection()
+        self._clear_nav_checks()
+        self.nav_home_btn.setChecked(True)
+        self._refresh_home_overview()
+        self._switch_stack(0)
+
+    def show_friends_view(self):
+        self.active_room_code = None
+        self.rooms_list.clearSelection()
+        self._clear_nav_checks()
+        self.nav_friends_btn.setChecked(True)
+        self.refresh_friends_ui()
+        self._switch_stack(2)
+
+    def show_profile_view(self):
+        self.active_room_code = None
+        self.rooms_list.clearSelection()
+        self._clear_nav_checks()
+        self.customize_icon_btn.setChecked(True)
+        self.display_name_input.setText(self.display_name)
+        self.status_note_input.setText(self.status_note)
+        if hasattr(self, "bio_input"):
+            self.bio_input.setText(self.bio_text)
+        self.remove_photo_btn.setVisible(bool(self.avatar_b64))
+        self._refresh_color_swatches()
+        self._refresh_gradient_controls_ui()
+        self._sync_profile_preview()
+        self._switch_stack(3)
+
+    def refresh_rooms_sidebar(self):
+        self.rooms_list.clear()
+        for room in self.rooms:
+            item = QListWidgetItem(self._room_icon(room["code"], 26), f"  {room['name']}")
+            item.setToolTip(room["code"])
+            item.setData(Qt.ItemDataRole.UserRole, room["code"])
+            self.rooms_list.addItem(item)
+            if self.active_room_code and room["code"] == self.active_room_code:
+                self.rooms_list.setCurrentItem(item)
+        if hasattr(self, "home_jump_row") and self.stack.currentIndex() == 0:
+            self._refresh_home_overview()
+
+    def on_room_item_clicked(self, item):
+        code = item.data(Qt.ItemDataRole.UserRole)
+        self.open_room(code)
+
+    def create_new_room(self):
+        name = self.new_room_name_input.text().strip() or "New Room"
+        code = generate_chat_code()
+        while any(r["code"] == code for r in self.rooms):
+            code = generate_chat_code()
+        self.rooms.append({"code": code, "name": name})
+        self.save_profile()
+        self.new_room_name_input.clear()
+        self.refresh_rooms_sidebar()
+        self.open_room(code)
+        self.copy_current_room_code()
+
+    def join_room_by_code(self):
+        raw_code = self.join_code_input.text().strip().upper()
+        if not raw_code:
+            QMessageBox.warning(self, "Code Required", "Please enter a permanent room code.")
+            return
+        if not re.match(r"^[A-Z0-9\-]{4,20}$", raw_code):
+            QMessageBox.warning(
+                self, "Invalid Format", "Room codes must be 4–20 uppercase letters, numbers, or hyphens."
+            )
+            return
+        existing = next((r for r in self.rooms if r["code"] == raw_code), None)
+        if existing:
+            self.join_code_input.clear()
+            self.join_alias_input.clear()
+            self.open_room(raw_code)
+            return
+
+        alias = self.join_alias_input.text().strip() or f"Room {raw_code}"
+        self.rooms.append({"code": raw_code, "name": alias})
+        self.save_profile()
+        self.join_code_input.clear()
+        self.join_alias_input.clear()
+        self.refresh_rooms_sidebar()
+        self.open_room(raw_code)
+
+    def _sync_rooms_with_server(self):
+        """Anunta serverul in ce camere sunt (primesc mesaje) si reia lista de membri."""
+        try:
+            self.ws.send(json.dumps({
+                "type": "sync_rooms",
+                "rooms": [r["code"] for r in self.rooms if isinstance(r, dict) and r.get("code")],
+            }))
+        except Exception:
+            pass
+        for _r in self.rooms:
+            if isinstance(_r, dict) and _r.get("code"):
+                self._fetch_room_avatar(_r["code"])
+        if self.active_room_code:
+            self._fetch_room_members(self.active_room_code)
+
+    def _periodic_members_refresh(self):
+        if self.active_room_code and not self._closing:
+            self._fetch_room_members(self.active_room_code)
+
+    def _fetch_room_members(self, code):
+        worker = RoomMembersWorker(code)
+        worker.loaded.connect(self._on_room_members_loaded)
+        worker.failed.connect(self._on_room_members_failed)
+        self._workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        worker.start()
+
+    def _on_room_members_loaded(self, code, names):
+        key = str(code).upper()
+        self.room_members_cache[key] = list(names)
+        self.room_members_loaded.add(key)
+        self._members_retry.pop(key, None)
+        if hasattr(self, "members_btn"):
+            self.members_btn.setToolTip("")
+        if self.active_room_code and self.active_room_code.upper() == key:
+            self.refresh_room_members_indicator(self.active_room_code)
+
+    def _on_room_members_failed(self, code, err):
+        key = str(code).upper()
+        print(f"[members] nu pot incarca membrii {key}: {err}", file=sys.stderr)
+        if hasattr(self, "members_btn"):
+            self.members_btn.setToolTip(f"Lista de membri de pe server nu s-a putut incarca: {err}")
+        tries = self._members_retry.get(key, 0)
+        if tries < 5 and not self._closing:
+            self._members_retry[key] = tries + 1
+            QTimer.singleShot(3000, lambda c=code: self._fetch_room_members(c))
+
+    def open_room(self, code):
+        room = next((r for r in self.rooms if r["code"] == code), None)
+        if not room:
+            return
+        self.active_room_code = code
+        self._clear_nav_checks()
+        self.chat_title_lbl.setText(room["name"])
+        self.chat_code_pill.setText(room["code"])
+        self.msg_input.setPlaceholderText(f"Message {room['name']}")
+
+        for i in range(self.rooms_list.count()):
+            it = self.rooms_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == code:
+                self.rooms_list.setCurrentItem(it)
+                break
+
+        self._render_room_history_from_disk(code)
+        self.refresh_room_members_indicator(code)
+        self._switch_stack(1)
+        self.msg_input.setFocus()
+        try:
+            self.ws.send(json.dumps({"type": "join_room", "room_code": code}))
+        except Exception:
+            pass
+        self._fetch_room_members(code)
+        self._update_room_icon(code)
+        self._fetch_room_avatar(code)
+
+        worker = RoomHistoryWorker(code, limit=300)
+        worker.loaded.connect(self._on_remote_room_history)
+        self._workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        worker.start()
+
+    def _render_room_history_from_disk(self, code):
+        while self.messages_layout.count() > 1:
+            child = self.messages_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+            elif child.layout():
+                while child.layout().count():
+                    sub = child.layout().takeAt(0)
+                    if sub.widget():
+                        sub.widget().deleteLater()
+
+        history = load_json(self.room_history_file(code), [])
+        history_changed = False
+        if isinstance(history, list):
+            indexed = [
+                (idx, e) for idx, e in enumerate(history) if isinstance(e, dict)
+            ]
+            indexed.sort(key=lambda pair: (_parse_msg_timestamp(pair[1], pair[0]), pair[0]))
+            for _idx, entry in indexed:
+                raw_user = str(entry.get("username") or entry.get("name") or "?")
+                disp = str(entry.get("display_name") or raw_user)
+                is_mine = bool(entry.get("is_mine", False))
+                is_self_msg = is_mine or (raw_user.casefold() == self.username.casefold())
+                msg_id = str(entry.get("id") or "")
+                if not msg_id:
+                    msg_id = secrets.token_hex(7)
+                    entry["id"] = msg_id
+                    history_changed = True
+                if is_self_msg:
+                    disp = self.display_name
+                    peer_b64 = self.avatar_b64
+                    row_color = self.avatar_color
+                else:
+                    disp, row_color, peer_b64 = self._get_peer_appearance(
+                        raw_user,
+                        fallback_disp=disp,
+                        fallback_color=entry.get("avatar_color"),
+                        fallback_b64=entry.get("avatar_b64"),
+                    )
+                self.render_message(
+                    display_name=disp,
+                    username=raw_user,
+                    text=str(entry.get("text", "")),
+                    time_str=str(entry.get("time", "")),
+                    is_mine=is_self_msg,
+                    custom_color=row_color,
+                    avatar_b64=peer_b64,
+                    attachment=entry.get("attachment") if isinstance(entry.get("attachment"), dict) else None,
+                    save=False,
+                    message_id=msg_id,
+                    deleted=bool(entry.get("deleted", False)),
+                )
+        if history_changed:
+            try:
+                save_json(self.room_history_file(code), history)
+            except OSError:
+                pass
+
+    def _on_remote_room_history(self, room_code, remote_msgs):
+        if not isinstance(remote_msgs, list):
+            return
+        h_file = self.room_history_file(room_code)
+        local_history = load_json(h_file, [])
+        if not isinstance(local_history, list):
+            local_history = []
+
+        prev_ids = {
+            str(e.get("id") or "").strip()
+            for e in local_history
+            if isinstance(e, dict) and str(e.get("id") or "").strip()
         }
 
-    print(f"{name} s-a conectat ({session_id}). Sockets active: {len(clients)}")
-    _new_rooms = await asyncio.to_thread(db_add_room_members, name, sorted(initial_rooms))
-    await _announce_new_member(name, _new_rooms)
+        by_id = {}
+        order_counter = 0
+        order_rank = {}
+        for entry in local_history:
+            if isinstance(entry, dict):
+                mid = str(entry.get("id") or "").strip()
+                if mid:
+                    if not entry.get("created_at"):
+                        entry["created_at"] = _parse_msg_timestamp(entry, order_counter)
+                    by_id[mid] = entry
+                    if mid not in order_rank:
+                        order_rank[mid] = order_counter
+                        order_counter += 1
 
-    def _load_welcome_data():
-        prof = get_user_profile(name)
-        social = get_user_social_state(name)
-        relevant_users = [name] + social["friends"] + social["incoming_requests"] + social["outgoing_requests"]
-        profiles = get_profiles_for_usernames(relevant_users)
-        return prof, social, profiles
-
-    prof, social, relevant_profiles = await asyncio.to_thread(_load_welcome_data)
-    await _send_safe(websocket, {
-        "type": "welcome",
-        "username": name,
-        "session_id": session_id,
-        "profile": prof,
-        "profiles": relevant_profiles,
-        "social": social,
-    })
-    await _broadcast_presence()
-
-    try:
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                data = json.loads(raw)
-            except ValueError:
+        mutated_existing = False
+        added_entries = []
+        for m in remote_msgs:
+            if not isinstance(m, dict):
                 continue
-            if not isinstance(data, dict):
+            mid = str(m.get("id") or "").strip()
+            if not mid:
                 continue
+            sender = str(m.get("username") or m.get("name") or "?")
+            is_self = sender.casefold() == self.username.casefold()
+            disp, color, b64 = self._get_peer_appearance(
+                sender,
+                fallback_disp=str(m.get("display_name") or sender),
+            )
+            deleted = bool(m.get("deleted", False))
+            att = None if deleted else (m.get("attachment") if isinstance(m.get("attachment"), dict) else None)
+            ts_val = m.get("created_at")
+            if not isinstance(ts_val, (int, float)) or ts_val <= 0:
+                ts_val = _parse_msg_timestamp(m, order_counter)
 
-            msg_type = str(data.get("type") or "chat").strip()
-
-            # Gestionare abonare la camere (izolare trafic per cameră)
-            if msg_type == "sync_rooms":
-                raw_rooms = data.get("rooms")
-                if isinstance(raw_rooms, list):
-                    valid_rooms = {"GLOBAL-0001"}
-                    for rc in raw_rooms[:50]:
-                        if isinstance(rc, str) and ROOM_CODE_RE.match(rc.strip().upper()):
-                            valid_rooms.add(rc.strip().upper())
-                    async with state_lock:
-                        if websocket in clients:
-                            clients[websocket]["rooms"] = valid_rooms
-                    _nr = await asyncio.to_thread(db_add_room_members, name, sorted(valid_rooms))
-                    await _announce_new_member(name, _nr)
-                continue
-
-            if msg_type == "join_room":
-                rc = str(data.get("room_code") or "").strip().upper()
-                if ROOM_CODE_RE.match(rc):
-                    async with state_lock:
-                        if websocket in clients:
-                            clients[websocket]["rooms"].add(rc)
-                    _nr = await asyncio.to_thread(db_add_room_members, name, [rc])
-                    await _announce_new_member(name, _nr)
-                continue
-
-            if msg_type == "leave_room":
-                rc = str(data.get("room_code") or "").strip().upper()
-                if rc and rc != "GLOBAL-0001":
-                    async with state_lock:
-                        if websocket in clients:
-                            clients[websocket]["rooms"].discard(rc)
-                    await asyncio.to_thread(db_remove_room_member, name, rc)
-                continue
-
-            if msg_type in ("delete_message", "message_delete"):
-                msg_id = str(
-                    data.get("message_id")
-                    or data.get("id")
-                    or data.get("deleted_id")
-                    or ""
-                ).strip()
-                fb_room = str(data.get("room_code") or "GLOBAL-0001").strip().upper()
-                text_hint = str(data.get("text") or data.get("clean_text") or "").strip()
-                time_hint = str(data.get("time") or "").strip()
-                await _handle_delete_message(
-                    websocket,
-                    name,
-                    msg_id,
-                    fb_room,
-                    text_hint=text_hint,
-                    time_hint=time_hint,
-                )
-                continue
-
-            if msg_type == "room_avatar_set":
-                rc = str(data.get("room_code") or "").strip().upper()
-                if not ROOM_CODE_RE.match(rc):
-                    continue
-                async with state_lock:
-                    in_room = websocket in clients and rc in clients[websocket].get("rooms", set())
-                if not in_room:
-                    continue
-                if not await allow_ws_action(name.casefold(), "profile", max_calls=6, window_sec=15.0):
-                    continue
-                room_owner = await asyncio.to_thread(db_get_room_owner, rc)
-                if not room_owner or room_owner.casefold() != name.casefold():
-                    current_av = await asyncio.to_thread(db_get_room_avatar, rc)
-                    await _send_safe(websocket, {
-                        "type": "room_avatar_denied",
-                        "room_code": rc,
-                        "owner": room_owner,
-                        "avatar_b64": current_av,
-                    })
-                    continue
-                raw_av = data.get("avatar_b64")
-                if isinstance(raw_av, str) and raw_av.strip():
-                    clean_av = sanitize_media_b64(raw_av, MAX_AVATAR_B64, allowed_kinds={"image"})
-                    if not clean_av:
-                        continue
-                else:
-                    clean_av = None
-                await asyncio.to_thread(db_set_room_avatar, rc, clean_av, name)
-                await broadcast_to_room(
-                    rc,
-                    {"type": "room_avatar_updated", "room_code": rc, "avatar_b64": clean_av, "by": name, "owner": room_owner},
-                )
-                continue
-
-            if msg_type == "ping":
-                await _handle_ping_event(websocket, name, data)
-                continue
-
-            if msg_type in ("profile_update", "update_profile"):
-                await _handle_profile_sync_ws(websocket, name, data)
-                continue
-
-            if msg_type == "get_profile":
-                target_u = str(data.get("username") or "").strip()
-                target_prof = await asyncio.to_thread(get_user_profile, target_u) if target_u else None
-                await _send_safe(websocket, {
-                    "type": "profile_response",
-                    "username": target_u,
-                    "profile": target_prof,
-                })
-                continue
-
-            if msg_type == "friend_remove":
-                target_u = str(data.get("username") or "").strip()
-                if target_u:
-                    await asyncio.to_thread(db_remove_friendship, name, target_u)
-                    await send_to_user(target_u, {
-                        "type": "friend_removed",
-                        "by": name,
-                    })
-                continue
-
-            if not await allow_ws_action(user_lower, "chat", max_calls=20, window_sec=10.0):
-                await _send_safe(websocket, {
-                    "type": "error",
-                    "code": "RATE_LIMITED",
-                    "message": "Trimiți mesaje prea repede. Așteaptă câteva secunde.",
-                })
-                continue
-
-            raw_text = data.get("text")
-            text = raw_text.strip()[:MAX_TEXT] if isinstance(raw_text, str) else ""
-            attachment = sanitize_attachment(data.get("attachment"))
-            if not text and not attachment:
-                continue
-
-            time_str = data.get("time")
-            if not isinstance(time_str, str) or len(time_str) > 8:
-                time_str = time.strftime("%H:%M")
-
-            # Gestionare cereri de prietenie persistate în SQLite (funcționează și offline)
-            friend_req_m = re.match(r"^\[FRIEND_REQ:([^\]]+)\]$", text)
-            if friend_req_m:
-                target_user = friend_req_m.group(1).strip()
-                status_res, exact_target = await asyncio.to_thread(db_send_friend_request, name, target_user)
-                if exact_target:
-                    if status_res == "auto_accepted":
-                        await push_profile_to_user(exact_target, name)
-                        await push_profile_to_user(name, exact_target)
-                        await send_to_user(exact_target, {
-                            "type": "chat",
-                            "id": uuid.uuid4().hex[:14],
-                            "name": name,
-                            "display_name": name,
-                            "text": f"[FRIEND_ACC:{exact_target}]",
-                            "time": time_str,
-                        })
-                        await _send_safe(websocket, {
-                            "type": "chat",
-                            "id": uuid.uuid4().hex[:14],
-                            "name": exact_target,
-                            "display_name": exact_target,
-                            "text": f"[FRIEND_ACC:{name}]",
-                            "time": time_str,
-                        })
-                    elif status_res in ("sent", "already_pending"):
-                        await push_profile_to_user(exact_target, name)
-                        await send_to_user(exact_target, {
-                            "type": "chat",
-                            "id": uuid.uuid4().hex[:14],
-                            "name": name,
-                            "display_name": name,
-                            "text": f"[FRIEND_REQ:{exact_target}]",
-                            "time": time_str,
-                        })
-                continue
-
-            friend_acc_m = re.match(r"^\[FRIEND_ACC:([^\]]+)\]$", text)
-            if friend_acc_m:
-                target_user = friend_acc_m.group(1).strip()
-                exact_sender = await asyncio.to_thread(db_respond_friend_request, name, target_user, True)
-                if exact_sender:
-                    await push_profile_to_user(exact_sender, name)
-                    await send_to_user(exact_sender, {
-                        "type": "chat",
-                        "id": uuid.uuid4().hex[:14],
-                        "name": name,
-                        "display_name": name,
-                        "text": f"[FRIEND_ACC:{exact_sender}]",
-                        "time": time_str,
-                    })
-                continue
-
-            friend_dec_m = re.match(r"^\[FRIEND_DEC:([^\]]+)\]$", text)
-            if friend_dec_m:
-                target_user = friend_dec_m.group(1).strip()
-                await asyncio.to_thread(db_respond_friend_request, name, target_user, False)
-                continue
-
-            explicit_room = data.get("room_code")
-            parsed_room, clean_text = extract_room_and_text(text)
-            if isinstance(explicit_room, str) and ROOM_CODE_RE.match(explicit_room.strip().upper()):
-                room_code = explicit_room.strip().upper()
-                if not text.startswith("[ROOM:"):
-                    wire_text = clean_text if room_code == "GLOBAL-0001" else f"[ROOM:{room_code}] {clean_text}"
-                else:
-                    wire_text = text
-            else:
-                room_code = parsed_room
-                wire_text = text
-
-            async with state_lock:
-                if websocket in clients:
-                    clients[websocket]["rooms"].add(room_code)
-            _nr = await asyncio.to_thread(db_add_room_members, name, [room_code])
-            await _announce_new_member(name, _nr)
-
-            requested_id = str(data.get("id") or data.get("message_id") or "").strip()
-            now_ts = time.time()
-            mentions = extract_mentions(clean_text)
-
-            def _save_message_db():
-                latest_prof = get_user_profile(name)
-                disp = data.get("display_name")
-                if isinstance(disp, str) and disp.strip():
-                    disp = disp.strip()[:MAX_DISPLAY_NAME]
-                elif latest_prof:
-                    disp = latest_prof["display_name"]
-                else:
-                    disp = name
-
-                av_b64 = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
-                if av_b64 is None and latest_prof:
-                    av_b64 = latest_prof["avatar_b64"]
-
-                m_id = requested_id if requested_id else uuid.uuid4().hex[:14]
-                with closing(db()) as conn, conn:
-                    existing = conn.execute(
-                        "SELECT sender_lower FROM messages WHERE id = ?",
-                        (m_id,),
-                    ).fetchone()
-                    if existing is None:
-                        conn.execute(
-                            """INSERT INTO messages (
-                                id, room_code, sender_name, sender_lower, display_name,
-                                text, time_str, created_at, edited_at, attachment_json,
-                                mentions_json, deleted, deleted_by
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
-                            (
-                                m_id,
-                                room_code,
-                                name,
-                                user_lower,
-                                disp,
-                                clean_text,
-                                time_str,
-                                now_ts,
-                                json.dumps(attachment, ensure_ascii=False) if attachment else None,
-                                json.dumps(mentions, ensure_ascii=False),
-                            ),
-                        )
-                        _prune_room_history(conn, room_code)
-                        return True, m_id, disp, av_b64, latest_prof
-                    elif str(existing["sender_lower"]) != user_lower:
-                        m_id = uuid.uuid4().hex[:14]
-                        conn.execute(
-                            """INSERT INTO messages (
-                                id, room_code, sender_name, sender_lower, display_name,
-                                text, time_str, created_at, edited_at, attachment_json,
-                                mentions_json, deleted, deleted_by
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, NULL)""",
-                            (
-                                m_id,
-                                room_code,
-                                name,
-                                user_lower,
-                                disp,
-                                clean_text,
-                                time_str,
-                                now_ts,
-                                json.dumps(attachment, ensure_ascii=False) if attachment else None,
-                                json.dumps(mentions, ensure_ascii=False),
-                            ),
-                        )
-                        _prune_room_history(conn, room_code)
-                        return True, m_id, disp, av_b64, latest_prof
-                    return False, m_id, disp, av_b64, latest_prof
-
-            inserted_new, msg_id, display_name, avatar_b64, latest_prof = await asyncio.to_thread(_save_message_db)
-
-            if not inserted_new:
-                await _send_safe(websocket, {
-                    "type": "message_ack",
-                    "client_temp_id": data.get("client_temp_id") or requested_id,
-                    "message_id": msg_id,
-                    "room_code": room_code,
-                    "created_at": now_ts,
-                    "duplicate": True,
-                })
-                continue
-
-            payload_out: Dict[str, Any] = {
-                "type": "chat",
-                "id": msg_id,
-                "room_code": room_code,
-                "name": name,
-                "username": name,
-                "display_name": display_name,
-                "text": wire_text,
-                "clean_text": clean_text,
-                "time": time_str,
-                "created_at": now_ts,
-                "avatar_b64": avatar_b64,
-                "mentions": mentions,
-                "profile": latest_prof,
+            merged_entry = {
+                "id": mid,
+                "name": disp,
+                "display_name": disp,
+                "username": sender,
+                "text": "" if deleted else str(m.get("text", "")),
+                "time": str(m.get("time", "")),
+                "created_at": float(ts_val),
+                "is_mine": is_self,
+                "deleted": deleted,
+                "deleted_by": m.get("deleted_by"),
+                "avatar_color": color,
+                "avatar_b64": b64,
             }
-            if attachment is not None:
-                payload_out["attachment"] = attachment
+            if att:
+                merged_entry["attachment"] = att
 
-            # Trimitem mesajul DOAR membrilor din camera respectivă
-            await broadcast_to_room(room_code, payload_out, exclude=websocket)
-            await _send_safe(websocket, {
-                "type": "message_ack",
-                "client_temp_id": data.get("client_temp_id") or requested_id,
-                "message_id": msg_id,
+            if mid not in by_id:
+                by_id[mid] = merged_entry
+                order_rank[mid] = order_counter
+                order_counter += 1
+                added_entries.append(merged_entry)
+            else:
+                prev_ts = by_id[mid].get("created_at")
+                if (
+                    by_id[mid].get("deleted") != deleted
+                    or by_id[mid].get("text") != merged_entry["text"]
+                    or prev_ts != merged_entry["created_at"]
+                ):
+                    by_id[mid].update(merged_entry)
+                    mutated_existing = True
+
+        sorted_items = sorted(
+            by_id.items(),
+            key=lambda kv: (_parse_msg_timestamp(kv[1], order_rank.get(kv[0], 0)), order_rank.get(kv[0], 0)),
+        )
+        merged_list = [item[1] for item in sorted_items][-MAX_HISTORY:]
+
+        if mutated_existing or added_entries or merged_list != local_history:
+            try:
+                save_json(h_file, merged_list)
+            except OSError:
+                pass
+            if self.active_room_code == room_code:
+                if mutated_existing:
+                    self._render_room_history_from_disk(room_code)
+                elif added_entries:
+                    for entry in added_entries:
+                        mid = str(entry.get("id") or "")
+                        if mid and mid not in prev_ids:
+                            raw_user = str(entry.get("username") or "?")
+                            disp, row_color, peer_b64 = self._get_peer_appearance(
+                                raw_user,
+                                fallback_disp=str(entry.get("display_name") or raw_user),
+                                fallback_color=entry.get("avatar_color"),
+                                fallback_b64=entry.get("avatar_b64"),
+                            )
+                            self.render_message(
+                                display_name=disp,
+                                username=raw_user,
+                                text=str(entry.get("text", "")),
+                                time_str=str(entry.get("time", "")),
+                                is_mine=bool(entry.get("is_mine", False)),
+                                custom_color=row_color,
+                                avatar_b64=peer_b64,
+                                attachment=entry.get("attachment") if isinstance(entry.get("attachment"), dict) else None,
+                                save=False,
+                                message_id=mid,
+                                deleted=bool(entry.get("deleted", False)),
+                            )
+        if self.active_room_code == room_code:
+            self.refresh_room_members_indicator(room_code)
+
+    def _room_icon(self, code, size=24, color=TEXT_MUTED):
+        pm = b64_to_circular_pixmap(self.room_avatars.get(str(code).upper()), size)
+        if pm is not None:
+            return QIcon(pm)
+        return make_vector_icon("hash", color, max(12, size - 10))
+
+    def _update_room_icon(self, code=None):
+        code = code or self.active_room_code
+        if not code or not hasattr(self, "chat_room_icon"):
+            return
+        self._update_room_icon_tooltip(code)
+        pm = b64_to_circular_pixmap(self.room_avatars.get(str(code).upper()), 34)
+        if pm is not None:
+            self.chat_room_icon.setPixmap(pm)
+            self.chat_room_icon.setStyleSheet(
+                f"background: transparent; border: 1px solid {BORDER_STRONG}; border-radius: 17px;"
+            )
+        else:
+            self.chat_room_icon.setPixmap(make_vector_icon("hash", ACCENT_HOVER, 17).pixmap(17, 17))
+            self.chat_room_icon.setStyleSheet(
+                f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.30); border-radius: 17px;"
+            )
+
+    def _update_room_icon_tooltip(self, code=None):
+        code = code or self.active_room_code
+        if not code or not hasattr(self, "chat_room_icon"):
+            return
+        if self.active_room_code and self.active_room_code.upper() != str(code).upper():
+            return
+        self.chat_room_icon.setToolTip(
+            "Change room picture" if self._is_room_owner(code) else "Only the chat creator can change the picture"
+        )
+        self.chat_room_icon.setCursor(
+            Qt.CursorShape.PointingHandCursor if self._is_room_owner(code) else Qt.CursorShape.ArrowCursor
+        )
+
+    def _on_room_icon_clicked(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self.active_room_code:
+            self.choose_room_photo(self.active_room_code)
+
+    def _is_room_owner(self, code):
+        owner = self.room_owners.get(str(code).upper())
+        return bool(owner) and owner.casefold() == self.username.casefold()
+
+    def _warn_not_room_owner(self):
+        QMessageBox.information(
+            self, "Room Picture", "Only the creator of this chat can change its picture."
+        )
+
+    def choose_room_photo(self, code):
+        if not self._is_room_owner(code):
+            self._warn_not_room_owner()
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Room Picture", str(Path.home()), "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not file_path:
+            return
+        encoded = image_file_to_b64(file_path, max_px=160)
+        if not encoded:
+            QMessageBox.warning(self, "Invalid Image", "Could not load the selected image file.")
+            return
+        self._set_room_avatar(code, encoded, send=True)
+
+    def remove_room_photo(self, code):
+        if not self._is_room_owner(code):
+            self._warn_not_room_owner()
+            return
+        self._set_room_avatar(code, None, send=True)
+
+    def _set_room_avatar(self, code, b64, send=False):
+        key = str(code).upper()
+        if b64:
+            if self.room_avatars.get(key) == b64 and not send:
+                return
+            self.room_avatars[key] = b64
+        else:
+            if key not in self.room_avatars and not send:
+                return
+            self.room_avatars.pop(key, None)
+        self.save_profile()
+        if send:
+            try:
+                self.ws.send(json.dumps({"type": "room_avatar_set", "room_code": key, "avatar_b64": b64 or ""}))
+            except Exception:
+                QMessageBox.warning(
+                    self, "Room Picture", "Not connected to the server, so the picture could not be saved for everyone."
+                )
+        self.refresh_rooms_sidebar()
+        if self.active_room_code and self.active_room_code.upper() == key:
+            self._update_room_icon(key)
+        if self.stack.currentIndex() == 0:
+            self._refresh_home_overview()
+
+    def _fetch_room_avatar(self, code):
+        worker = RoomAvatarWorker(code)
+        worker.loaded.connect(self._on_room_avatar_loaded)
+        self._workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        worker.start()
+
+    def _on_room_avatar_loaded(self, code, b64, owner=None):
+        key = str(code).upper()
+        if owner:
+            self.room_owners[key] = owner
+            self._update_room_icon_tooltip(key)
+        if (b64 or None) == self.room_avatars.get(key):
+            return
+        self._set_room_avatar(key, b64 or None)
+
+    def _on_code_pill_clicked(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.copy_current_room_code()
+
+    def copy_current_room_code(self):
+        if self.active_room_code:
+            QApplication.clipboard().setText(self.active_room_code)
+            code = self.active_room_code
+            self.chat_code_pill.setText("Copied!")
+            QTimer.singleShot(
+                1400,
+                lambda c=code: self.chat_code_pill.setText(c) if self.active_room_code == c else None,
+            )
+
+    def remove_current_room(self):
+        if not self.active_room_code:
+            return
+        self.remove_room_by_code(self.active_room_code)
+
+    def on_rooms_list_context_menu(self, pos):
+        item = self.rooms_list.itemAt(pos)
+        if not item:
+            return
+        code = item.data(Qt.ItemDataRole.UserRole)
+        room = next((r for r in self.rooms if r["code"] == code), None)
+        if not room:
+            return
+
+        menu = QMenu(self)
+        open_act = QAction("Open Room", menu)
+        copy_act = QAction(f"Copy Code ({code})", menu)
+        rename_act = QAction("Rename Room", menu)
+        pic_act = QAction("Change Room Picture", menu)
+        unpic_act = QAction("Remove Room Picture", menu)
+        is_owner = self._is_room_owner(code)
+        pic_act.setEnabled(is_owner)
+        unpic_act.setEnabled(is_owner and code.upper() in self.room_avatars)
+        delete_act = QAction("Leave Room", menu)
+        destroy_act = QAction("Delete Room for Everyone", menu)
+        if code == "GLOBAL-0001":
+            delete_act.setEnabled(False)
+        destroy_act.setEnabled(is_owner and code != "GLOBAL-0001")
+
+        open_act.triggered.connect(lambda: self.open_room(code))
+        copy_act.triggered.connect(lambda: QApplication.clipboard().setText(code))
+        rename_act.triggered.connect(lambda: self.rename_room_by_code(code))
+        pic_act.triggered.connect(lambda: self.choose_room_photo(code))
+        unpic_act.triggered.connect(lambda: self.remove_room_photo(code))
+        delete_act.triggered.connect(lambda: self.remove_room_by_code(code))
+        destroy_act.triggered.connect(lambda: self.delete_room_for_everyone(code))
+
+        menu.addAction(open_act)
+        menu.addAction(copy_act)
+        menu.addAction(rename_act)
+        menu.addAction(pic_act)
+        menu.addAction(unpic_act)
+        menu.addSeparator()
+        menu.addAction(delete_act)
+        menu.addAction(destroy_act)
+        menu.exec(self.rooms_list.viewport().mapToGlobal(pos))
+
+    def rename_room_by_code(self, code):
+        room = next((r for r in self.rooms if r["code"] == code), None)
+        if not room:
+            return
+        new_name, ok = QInputDialog.getText(self, "Rename Room", "New room name:", text=room["name"])
+        if ok and new_name.strip():
+            room["name"] = new_name.strip()
+            self.save_profile()
+            self.refresh_rooms_sidebar()
+            if self.active_room_code == code:
+                self.chat_title_lbl.setText(room["name"])
+                self.msg_input.setPlaceholderText(f"Message {room['name']}")
+
+    def remove_room_by_code(self, code):
+        """Iesire din chat (ceilalti raman). Daca esti creator, proprietatea trece la alt membru."""
+        if code == "GLOBAL-0001":
+            QMessageBox.information(self, "Default Room", "The General Lobby room cannot be removed.")
+            return
+        room = next((r for r in self.rooms if r["code"] == code), None)
+        room_name = room["name"] if room else code
+        msg = f"Leave '{room_name}'? You can rejoin later with the room code."
+        if self._is_room_owner(code):
+            msg += (
+                "\n\nYou are the creator: ownership will pass to the longest-standing member. "
+                "If nobody else is in the room, it will be deleted."
+            )
+        if QMessageBox.question(
+            self, "Leave Room", msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.ws.send(json.dumps({"type": "leave_room", "room_code": code}))
+        except Exception:
+            pass
+        self._remove_room_local(code)
+
+    def delete_room_for_everyone(self, code):
+        """Sterge definitiv camera pentru toti membrii (doar creatorul)."""
+        if code == "GLOBAL-0001":
+            return
+        if not self._is_room_owner(code):
+            self._warn_not_room_owner()
+            return
+        room = next((r for r in self.rooms if r["code"] == code), None)
+        room_name = room["name"] if room else code
+        if QMessageBox.warning(
+            self, "Delete Room",
+            f"Permanently delete '{room_name}' for EVERYONE?\n\n"
+            "All messages will be erased and every member will be removed. This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.ws.send(json.dumps({"type": "delete_room", "room_code": code}))
+        except Exception:
+            QMessageBox.warning(self, "Delete Room", "Not connected to the server. Please try again.")
+
+    def _remove_room_local(self, code, delete_history=False):
+        key = str(code).upper()
+        self.rooms = [r for r in self.rooms if str(r["code"]).upper() != key]
+        self.room_avatars.pop(key, None)
+        self.room_owners.pop(key, None)
+        self.room_members_cache.pop(key, None)
+        if delete_history:
+            try:
+                self.room_history_file(code).unlink(missing_ok=True)
+            except Exception:
+                pass
+        self.save_profile()
+        self.refresh_rooms_sidebar()
+        if self.active_room_code and self.active_room_code.upper() == key:
+            self.show_home_view()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w = self.width()
+        if hasattr(self, "sidebar"):
+            if w < 520:
+                self.sidebar.setFixedWidth(68)
+                self.nav_home_btn.setText("")
+                self.nav_friends_btn.setText("")
+            elif w < 720:
+                self.sidebar.setFixedWidth(190)
+                self.nav_home_btn.setText("  Home")
+                self.nav_friends_btn.setText("  Friends")
+            else:
+                self.sidebar.setFixedWidth(260)
+                self.nav_home_btn.setText("  Home")
+                self.nav_friends_btn.setText("  Friends")
+
+    # --- Chat Messaging & Media ---
+
+    def _set_pending_attachment(self, att):
+        self.pending_attachment = att
+        if att:
+            self.attachment_badge.setText("PHOTO")
+            self.attachment_name_lbl.setText(str(att.get("name") or "Photo"))
+            self.attachment_bar.setVisible(True)
+        else:
+            self.attachment_bar.setVisible(False)
+
+    def _clear_pending_attachment(self):
+        self._set_pending_attachment(None)
+
+    def choose_chat_photo(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Upload Photo from Computer",
+            str(Path.home()),
+            "Photos (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not file_path:
+            return
+        att, err = prepare_media_attachment(file_path)
+        if err or not att:
+            QMessageBox.warning(self, "Attachment Error", err or "Could not attach photo.")
+            return
+        att["kind"] = "image"
+        self._set_pending_attachment(att)
+        self.msg_input.setFocus()
+
+    def _dispatch_chat_payload(self, text="", attachment=None):
+        if not self.active_room_code:
+            return
+        clean_text = (text or "").strip()
+        if not clean_text and not attachment:
+            return
+        now = datetime.now().strftime("%H:%M")
+        wire_text = (
+            clean_text
+            if self.active_room_code == "GLOBAL-0001"
+            else f"[ROOM:{self.active_room_code}] {clean_text}"
+        )
+        client_msg_id = secrets.token_hex(7)
+        payload = {
+            "id": client_msg_id,
+            "message_id": client_msg_id,
+            "text": wire_text,
+            "time": now,
+            "display_name": self.display_name,
+            "avatar_color": self.avatar_color,
+            "avatar_b64": self.avatar_b64,
+        }
+        if isinstance(attachment, dict) and attachment.get("data_b64"):
+            payload["attachment"] = {
+                "kind": attachment.get("kind", "image"),
+                "name": attachment.get("name", ""),
+                "data_b64": attachment.get("data_b64"),
+            }
+
+        try:
+            self.ws.send(json.dumps(payload))
+        except (ConnectionClosed, OSError):
+            self.on_ws_lost()
+            return
+
+        self.render_message(
+            display_name=self.display_name,
+            username=self.username,
+            text=clean_text,
+            time_str=now,
+            is_mine=True,
+            custom_color=self.avatar_color,
+            avatar_b64=self.avatar_b64,
+            attachment=payload.get("attachment"),
+            save=True,
+            room_code=self.active_room_code,
+            message_id=client_msg_id,
+        )
+
+    def _collect_room_members(self, room_code):
+        """Build sorted list of member dicts for a room from online_users, friends, peer_profiles, and room history."""
+        seen = {}
+        online_cf = {u.casefold() for u in getattr(self, "online_users", []) if isinstance(u, str)}
+
+        def _add_user(uname, disp_hint=None, color_hint=None, b64_hint=None):
+            if not uname or not isinstance(uname, str):
+                return
+            u_clean = uname.strip()
+            if not u_clean:
+                return
+            u_cf = u_clean.casefold()
+            if u_cf in seen:
+                return
+            is_me = u_cf == self.username.casefold()
+            if is_me:
+                seen[u_cf] = {
+                    "username": self.username,
+                    "display_name": self.display_name,
+                    "online": True,
+                    "is_me": True,
+                    "avatar_color": self.avatar_color,
+                    "avatar_b64": self.avatar_b64,
+                }
+                return
+            disp, col, b64 = self._get_peer_appearance(
+                u_clean,
+                fallback_disp=disp_hint or u_clean,
+                fallback_color=color_hint,
+                fallback_b64=b64_hint,
+            )
+            seen[u_cf] = {
+                "username": u_clean,
+                "display_name": disp or u_clean,
+                "online": u_cf in online_cf,
+                "is_me": False,
+                "avatar_color": col or default_color_for(u_clean),
+                "avatar_b64": b64,
+            }
+
+        _add_user(self.username)
+        room_key = str(room_code).upper()
+        if room_key in self.room_members_loaded:
+            # Lista oficiala de pe server: identica pentru toti utilizatorii camerei.
+            for sm in self.room_members_cache.get(room_key, []):
+                _add_user(sm)
+            hist = []
+        else:
+            # Temporar (pana vine lista de pe server): doar cei vazuti in istoricul camerei.
+            for sm in self.room_members_cache.get(room_key, []):
+                _add_user(sm)
+            hist = load_json(self.room_history_file(room_code), [])
+        if isinstance(hist, list):
+            for entry in hist:
+                if isinstance(entry, dict):
+                    u_e = entry.get("username") or entry.get("name")
+                    _add_user(
+                        u_e,
+                        disp_hint=entry.get("display_name") or entry.get("name"),
+                        color_hint=entry.get("avatar_color"),
+                        b64_hint=entry.get("avatar_b64"),
+                    )
+
+        members_list = list(seen.values())
+        members_list.sort(
+            key=lambda item: (
+                0 if item.get("is_me") else (1 if item.get("online") else 2),
+                str(item.get("display_name") or item.get("username") or "").casefold(),
+            )
+        )
+        return members_list
+
+    def refresh_room_members_indicator(self, room_code=None):
+        code = room_code or self.active_room_code
+        if not code or not hasattr(self, "members_btn"):
+            return
+        members_info = self._collect_room_members(code)
+        total_cnt = len(members_info)
+        online_cnt = sum(1 for m in members_info if m.get("online"))
+        self.members_btn.setText(f"  {online_cnt} online")
+        self.members_btn.setToolTip(f"{online_cnt} online · {total_cnt} members")
+
+    def toggle_room_members_popover(self):
+        code = self.active_room_code or "GLOBAL-0001"
+        room = next((r for r in self.rooms if r["code"] == code), {"name": code, "code": code})
+        members_info = self._collect_room_members(code)
+        pop = RoomMembersPopover(
+            room_name=room.get("name", code),
+            room_code=code,
+            members_info=members_info,
+            parent=self,
+        )
+        pop.mention_selected.connect(self.insert_mention)
+        pop.ping_selected.connect(lambda u: self.send_ping_notification(target_username=u))
+        pop.profile_selected.connect(lambda u, w: self.open_user_profile_card(u, w))
+        pop.popup_below(self.members_btn)
+
+    def _open_quick_mention_menu(self):
+        menu = QMenu(self)
+        act_all = QAction("Ping @everyone (Notify all in room)", menu)
+        act_all.triggered.connect(lambda: self.insert_mention("everyone"))
+        menu.addAction(act_all)
+
+        act_here = QAction("Ping @here (Notify active members)", menu)
+        act_here.triggered.connect(lambda: self.insert_mention("here"))
+        menu.addAction(act_here)
+
+        code = self.active_room_code or "GLOBAL-0001"
+        members_info = [m for m in self._collect_room_members(code) if not m.get("is_me")]
+        if members_info:
+            menu.addSeparator()
+            for m in members_info[:12]:
+                uname = m.get("username")
+                disp = m.get("display_name") or uname
+                label = f"@{uname}" if disp == uname else f"@{uname} ({disp})"
+                act_u = QAction(label, menu)
+                act_u.triggered.connect(lambda _=False, u=uname: self.insert_mention(u))
+                menu.addAction(act_u)
+
+        pos = self.mention_quick_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4))
+        menu.exec(pos)
+
+    def _on_msg_input_changed(self, text):
+        if not hasattr(self, "mention_suggest_bar"):
+            return
+        m = re.search(r"(?:^|\s)@([\w.\-]*)$", text)
+        if not m:
+            self.mention_suggest_bar.setVisible(False)
+            return
+        prefix = m.group(1).casefold()
+        candidates = [("everyone", "Notify everyone"), ("here", "Notify active")]
+        code = self.active_room_code or "GLOBAL-0001"
+        for mem in self._collect_room_members(code):
+            if not mem.get("is_me"):
+                u = mem.get("username")
+                if u:
+                    candidates.append((u, mem.get("display_name") or u))
+
+        matched = [
+            (tok, lbl)
+            for tok, lbl in candidates
+            if not prefix or tok.casefold().startswith(prefix) or lbl.casefold().startswith(prefix)
+        ][:6]
+
+        self._clear_layout(self.mention_suggest_lay)
+        if not matched:
+            self.mention_suggest_bar.setVisible(False)
+            return
+
+        for tok, lbl in matched:
+            btn = QPushButton(f"@{tok}")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(lbl)
+            is_broadcast = tok in ("everyone", "here")
+            btn.setStyleSheet(
+                "QPushButton { background-color: rgba(245, 166, 35, 0.16); color: #ffd166;"
+                " border: 1px solid rgba(245, 166, 35, 0.40); border-radius: 6px;"
+                " padding: 3px 9px; font-size: 11px; font-weight: 700; }"
+                "QPushButton:hover { background-color: rgba(245, 166, 35, 0.28); }"
+                if is_broadcast
+                else f"QPushButton {{ background-color: {BG_ELEVATED}; color: {TEXT_PRIMARY};"
+                f" border: 1px solid {BORDER_STRONG}; border-radius: 6px;"
+                f" padding: 3px 9px; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {ACCENT}; color: #ffffff; border: 1px solid {ACCENT}; }}"
+            )
+            btn.clicked.connect(lambda _=False, t=tok: self._complete_mention_token(t))
+            self.mention_suggest_lay.addWidget(btn)
+        self.mention_suggest_lay.addStretch()
+        self.mention_suggest_bar.setVisible(True)
+
+    def _complete_mention_token(self, token_name):
+        cur = self.msg_input.text()
+        replaced = re.sub(r"(?<=^@)[\w.\-]*$|(?<=\s@)[\w.\-]*$", f"{token_name} ", cur)
+        if replaced == cur:
+            self.insert_mention(token_name)
+        else:
+            self.msg_input.setText(replaced)
+            self.msg_input.setFocus()
+        self.mention_suggest_bar.setVisible(False)
+
+    def send_message(self):
+        text = self.msg_input.text().strip()
+        att = self.pending_attachment
+        if not text and not att:
+            return
+        if not self.active_room_code:
+            return
+        self._dispatch_chat_payload(text=text, attachment=att)
+        self.msg_input.clear()
+        if hasattr(self, "mention_suggest_bar"):
+            self.mention_suggest_bar.setVisible(False)
+        if att is not None:
+            self._clear_pending_attachment()
+
+    def insert_mention(self, username):
+        if not username:
+            return
+        cur = self.msg_input.text()
+        token = f"@{username} "
+        if not cur or cur.endswith(" "):
+            self.msg_input.setText(cur + token)
+        else:
+            self.msg_input.setText(cur + " " + token)
+        self.msg_input.setFocus()
+
+    def copy_message_text(self, text):
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def on_ws_message(self, raw):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                ev_type = data.get("type")
+                if ev_type == "ping":
+                    from_disp = data.get("from_display_name") or data.get("from_user") or "Someone"
+                    rc = data.get("room_code") or "GLOBAL-0001"
+                    target_u = data.get("target_username")
+                    if target_u and str(target_u).casefold() != self.username.casefold() and str(data.get("from_user", "")).casefold() != self.username.casefold():
+                        return
+                    self._show_ping_alert(f"{from_disp} pinged #{rc}")
+                    return
+                if ev_type == "message_deleted":
+                    self._apply_remote_message_deleted(
+                        str(data.get("message_id") or ""),
+                        str(data.get("room_code") or ""),
+                        str(data.get("deleted_by") or ""),
+                    )
+                    return
+                if ev_type == "welcome":
+                    all_profs = data.get("profiles")
+                    if isinstance(all_profs, list):
+                        for p in all_profs:
+                            if isinstance(p, dict) and p.get("username"):
+                                u_raw = str(p["username"]).strip()
+                                u_k = u_raw.casefold()
+                                p["gradient"] = normalize_gradient_cfg(p.get("gradient"))
+                                self.peer_profiles[u_k] = p
+                                if p.get("avatar_b64"):
+                                    self.peer_avatars[u_k] = p.get("avatar_b64")
+                                if u_k != self.username.casefold():
+                                    self._refresh_visible_messages_for_user(
+                                        target_username=u_raw,
+                                        new_display_name=p.get("display_name") or u_raw,
+                                        custom_color=p.get("avatar_color"),
+                                        new_avatar_b64=p.get("avatar_b64"),
+                                        only_mine=False,
+                                    )
+                        self.save_profile()
+                        if hasattr(self, "friends_list_layout"):
+                            self.refresh_friends_ui()
+                    return
+                if ev_type == "profile_response":
+                    u_name = str(data.get("username") or "").strip()
+                    u_prof = data.get("profile") if isinstance(data.get("profile"), dict) else None
+                    if u_name and u_prof:
+                        u_prof["gradient"] = normalize_gradient_cfg(u_prof.get("gradient"))
+                        self.peer_profiles[u_name.casefold()] = u_prof
+                        if u_prof.get("avatar_b64"):
+                            self.peer_avatars[u_name.casefold()] = u_prof.get("avatar_b64")
+                        self.save_profile()
+                        if hasattr(self, "friends_list_layout"):
+                            self.refresh_friends_ui()
+                        if u_name.casefold() != self.username.casefold():
+                            self._refresh_visible_messages_for_user(
+                                target_username=u_name,
+                                new_display_name=u_prof.get("display_name") or u_name,
+                                custom_color=u_prof.get("avatar_color"),
+                                new_avatar_b64=u_prof.get("avatar_b64"),
+                                only_mine=False,
+                            )
+                            self._refresh_user_in_room_history(
+                                target_username=u_name,
+                                new_display_name=u_prof.get("display_name") or u_name,
+                                new_avatar_b64=u_prof.get("avatar_b64"),
+                                only_mine=False,
+                                new_avatar_color=u_prof.get("avatar_color"),
+                            )
+                            if hasattr(self, "friends_list_layout"):
+                                self.refresh_friends_ui()
+                        if self._active_popover is not None and getattr(self._active_popover, "username", "").casefold() == u_name.casefold():
+                            is_on = any(u.casefold() == u_name.casefold() for u in getattr(self, "online_users", []))
+                            self._active_popover.update_profile_data(u_prof, is_online=is_on)
+                    return
+                if ev_type == "profile_updated":
+                    u_name = str(data.get("username") or "").strip()
+                    u_prof = data.get("profile") if isinstance(data.get("profile"), dict) else None
+                    if u_name and u_prof:
+                        if "gradient" not in u_prof:
+                            u_prof["gradient"] = normalize_gradient_cfg({
+                                "mode": u_prof.get("gradient_mode", "none"),
+                                "effect": u_prof.get("gradient_effect", "smooth"),
+                                "colors": u_prof.get("gradient_colors", DEFAULT_GRADIENT_COLORS),
+                            })
+                        self.peer_profiles[u_name.casefold()] = u_prof
+                        if u_prof.get("avatar_b64"):
+                            self.peer_avatars[u_name.casefold()] = u_prof.get("avatar_b64")
+                        self.save_profile()
+                        self._refresh_visible_messages_for_user(
+                            target_username=u_name,
+                            new_display_name=u_prof.get("display_name") or u_name,
+                            custom_color=u_prof.get("avatar_color"),
+                            new_avatar_b64=u_prof.get("avatar_b64"),
+                            only_mine=False,
+                        )
+                        self._refresh_user_in_room_history(
+                            target_username=u_name,
+                            new_display_name=u_prof.get("display_name") or u_name,
+                            new_avatar_b64=u_prof.get("avatar_b64"),
+                            only_mine=False,
+                            new_avatar_color=u_prof.get("avatar_color"),
+                        )
+                        if hasattr(self, "friends_list_layout"):
+                            self.refresh_friends_ui()
+                    return
+                if ev_type == "room_member_joined":
+                    rc_j = str(data.get("room_code") or "").upper()
+                    u_j = str(data.get("username") or "").strip()
+                    if rc_j and u_j:
+                        lst = self.room_members_cache.setdefault(rc_j, [])
+                        if not any(x.casefold() == u_j.casefold() for x in lst):
+                            lst.append(u_j)
+                        if self.active_room_code and self.active_room_code.upper() == rc_j:
+                            self._fetch_room_members(self.active_room_code)
+                            self.refresh_room_members_indicator(self.active_room_code)
+                    return
+                if ev_type == "room_avatar_updated":
+                    rc_a = str(data.get("room_code") or "").upper()
+                    if rc_a and any(isinstance(x, dict) and str(x.get("code", "")).upper() == rc_a for x in self.rooms):
+                        av_in = data.get("avatar_b64")
+                        if isinstance(data.get("owner"), str) and data.get("owner").strip():
+                            self.room_owners[rc_a] = data.get("owner").strip()
+                        self._set_room_avatar(rc_a, av_in if isinstance(av_in, str) and av_in.strip() else None)
+                    return
+                if ev_type == "room_deleted":
+                    rc_x = str(data.get("room_code") or "").upper()
+                    if rc_x and any(str(x.get("code", "")).upper() == rc_x for x in self.rooms if isinstance(x, dict)):
+                        room_x = next(x for x in self.rooms if str(x.get("code", "")).upper() == rc_x)
+                        room_name_x = room_x.get("name") or rc_x
+                        by_x = str(data.get("by") or "")
+                        self._remove_room_local(rc_x, delete_history=True)
+                        if by_x.casefold() == self.username.casefold():
+                            QMessageBox.information(self, "Room Deleted", f"'{room_name_x}' was deleted.")
+                        else:
+                            QMessageBox.information(
+                                self, "Room Deleted",
+                                f"'{room_name_x}' was deleted by its creator and is no longer available.",
+                            )
+                    return
+                if ev_type == "room_owner_changed":
+                    rc_o = str(data.get("room_code") or "").upper()
+                    new_o = data.get("owner")
+                    if rc_o and isinstance(new_o, str) and new_o.strip():
+                        self.room_owners[rc_o] = new_o.strip()
+                        self._update_room_icon_tooltip(rc_o)
+                    return
+                if ev_type == "room_action_denied":
+                    rc_n = str(data.get("room_code") or "").upper()
+                    if rc_n and isinstance(data.get("owner"), str) and data.get("owner").strip():
+                        self.room_owners[rc_n] = data.get("owner").strip()
+                    QMessageBox.information(self, "Room", "Only the creator of this chat can do that.")
+                    return
+                if ev_type == "room_avatar_denied":
+                    rc_d = str(data.get("room_code") or "").upper()
+                    if rc_d:
+                        if isinstance(data.get("owner"), str) and data.get("owner").strip():
+                            self.room_owners[rc_d] = data.get("owner").strip()
+                        av_d = data.get("avatar_b64")
+                        self._set_room_avatar(rc_d, av_d if isinstance(av_d, str) and av_d.strip() else None)
+                        self._update_room_icon_tooltip(rc_d)
+                        self._warn_not_room_owner()
+                    return
+                if ev_type == "presence_update":
+                    ous = data.get("online_users")
+                    if isinstance(ous, list):
+                        self.online_users = [str(x) for x in ous if isinstance(x, str)]
+                        print(f"[ws] online acum: {self.online_users}", file=sys.stderr)
+                        self.refresh_room_members_indicator()
+                    return
+            if data.get("action") in ("delete", "delete_message") or data.get("deleted_id"):
+                del_id = str(data.get("message_id") or data.get("id") or data.get("deleted_id") or "")
+                if del_id:
+                    self._apply_remote_message_deleted(
+                        del_id,
+                        str(data.get("room_code") or ""),
+                        str(data.get("deleted_by") or data.get("name") or ""),
+                    )
+                return
+
+            sender = data.get("name")
+            text = data.get("text")
+            time_str = data.get("time", "")
+            sender_display = data.get("display_name")
+            attachment = data.get("attachment") if isinstance(data.get("attachment"), dict) else None
+            msg_id = str(data.get("id") or data.get("message_id") or secrets.token_hex(7))
+            if not isinstance(sender, str) or not isinstance(text, str):
+                return
+        except (ValueError, TypeError):
+            return
+
+        if text.startswith("[FRIEND_REQ:"):
+            match = re.match(r"^\[FRIEND_REQ:([^\]]+)\]$", text)
+            if match and match.group(1).casefold() == self.username.casefold():
+                if sender not in self.friends and sender not in self.incoming_requests:
+                    self.incoming_requests.append(sender)
+                    self.save_profile()
+                    self.refresh_friends_ui()
+                self._ensure_peer_profile(sender)
+            return
+
+        if text.startswith("[FRIEND_ACC:"):
+            match = re.match(r"^\[FRIEND_ACC:([^\]]+)\]$", text)
+            if match and match.group(1).casefold() == self.username.casefold():
+                self.outgoing_requests = [
+                    u for u in self.outgoing_requests if u.casefold() != sender.casefold()
+                ]
+                if sender not in self.friends:
+                    self.friends.append(sender)
+                self.save_profile()
+                self.refresh_friends_ui()
+                self._ensure_peer_profile(sender)
+            return
+
+        room_code = "GLOBAL-0001"
+        clean_text = text
+        room_match = re.match(r"^\[ROOM:([A-Z0-9\-]{4,20})\]\s*(.*)$", text, re.DOTALL)
+        if room_match:
+            room_code = room_match.group(1)
+            clean_text = room_match.group(2)
+
+        if not any(r["code"] == room_code for r in self.rooms):
+            return
+
+        disp = sender_display.strip() if isinstance(sender_display, str) and sender_display.strip() else sender
+        incoming_prof = data.get("profile") if isinstance(data.get("profile"), dict) else None
+        peer_changed = False
+        if incoming_prof and sender.casefold() != self.username.casefold():
+            incoming_prof["gradient"] = normalize_gradient_cfg(incoming_prof.get("gradient"))
+            self.peer_profiles[sender.casefold()] = incoming_prof
+            peer_changed = True
+
+        incoming_color = data.get("avatar_color") or (
+            incoming_prof.get("avatar_color") if isinstance(incoming_prof, dict) else None
+        )
+        if isinstance(incoming_color, str) and incoming_color.strip() and sender.casefold() != self.username.casefold():
+            prof_entry = self.peer_profiles.setdefault(sender.casefold(), {"username": sender})
+            if prof_entry.get("avatar_color") != incoming_color.strip():
+                prof_entry["avatar_color"] = incoming_color.strip()
+                peer_changed = True
+
+        incoming_b64 = data.get("avatar_b64")
+        if isinstance(incoming_b64, str) and incoming_b64.strip():
+            clean_b64 = incoming_b64.strip()
+            if self.peer_avatars.get(sender.casefold()) != clean_b64:
+                self.peer_avatars[sender.casefold()] = clean_b64
+                peer_changed = True
+            if sender.casefold() != self.username.casefold():
+                prof_entry = self.peer_profiles.setdefault(sender.casefold(), {"username": sender})
+                prof_entry["avatar_b64"] = clean_b64
+
+        if peer_changed:
+            self.save_profile()
+
+        disp, peer_color, peer_b64 = self._get_peer_appearance(
+            sender,
+            fallback_disp=disp,
+            fallback_color=incoming_color,
+            fallback_b64=incoming_b64,
+        )
+
+        if peer_changed and sender.casefold() != self.username.casefold():
+            self._refresh_visible_messages_for_user(
+                target_username=sender,
+                new_display_name=disp,
+                custom_color=peer_color,
+                new_avatar_b64=peer_b64,
+                only_mine=False,
+            )
+            self._refresh_user_in_room_history(
+                target_username=sender,
+                new_display_name=disp,
+                new_avatar_b64=peer_b64,
+                only_mine=False,
+                new_avatar_color=peer_color,
+            )
+
+        m_info = parse_message_mentions(clean_text, self.username, self.display_name)
+        if m_info.get("is_ping_for_me") and sender.casefold() != self.username.casefold():
+            if m_info.get("has_everyone"):
+                self._show_ping_alert(f"{disp} pinged @everyone in #{room_code}")
+            elif m_info.get("has_here"):
+                self._show_ping_alert(f"{disp} pinged @here in #{room_code}")
+            else:
+                self._show_ping_alert(f"{disp} mentioned you in #{room_code}")
+
+        if self.active_room_code == room_code:
+            self.render_message(
+                display_name=disp,
+                username=sender,
+                text=clean_text,
+                time_str=time_str,
+                is_mine=False,
+                custom_color=peer_color,
+                avatar_b64=peer_b64,
+                attachment=attachment,
+                save=True,
+                room_code=room_code,
+                message_id=msg_id,
+            )
+            self.refresh_room_members_indicator(room_code)
+        else:
+            self.append_room_history(
+                room_code,
+                display_name=disp,
+                username=sender,
+                text=clean_text,
+                time_str=time_str,
+                is_mine=False,
+                avatar_color=peer_color,
+                avatar_b64=peer_b64,
+                attachment=attachment,
+                message_id=msg_id,
+            )
+
+    def render_message(
+        self,
+        display_name,
+        username,
+        text,
+        time_str,
+        is_mine,
+        custom_color=None,
+        avatar_b64=None,
+        attachment=None,
+        save=True,
+        room_code=None,
+        message_id="",
+        deleted=False,
+    ):
+        msg_row = MessageRow(
+            display_name,
+            username,
+            text,
+            time_str,
+            is_mine,
+            custom_color=custom_color,
+            avatar_b64=avatar_b64,
+            attachment=attachment,
+            message_id=message_id or "",
+            deleted=bool(deleted),
+            current_username=self.username,
+            current_display_name=self.display_name,
+        )
+        msg_row.profile_clicked.connect(self.open_user_profile_card)
+        msg_row.delete_clicked.connect(self.request_delete_message)
+        msg_row.copy_text_clicked.connect(self.copy_message_text)
+        msg_row.mention_user_clicked.connect(self.insert_mention)
+        msg_row.ping_user_clicked.connect(lambda target_u: self.send_ping_notification(target_username=target_u))
+
+        insert_idx = max(0, self.messages_layout.count() - 1)
+        self.messages_layout.insertWidget(insert_idx, msg_row)
+        msg_row.show()
+        self.messages_layout.invalidate()
+        self.msg_container.adjustSize()
+
+        def _scroll_chat_bottom():
+            bar = self.scroll.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+        QTimer.singleShot(0, _scroll_chat_bottom)
+        QTimer.singleShot(60, _scroll_chat_bottom)
+
+        if save and room_code:
+            self.append_room_history(
+                room_code,
+                display_name,
+                username,
+                text,
+                time_str,
+                is_mine,
+                avatar_color=custom_color,
+                avatar_b64=avatar_b64,
+                attachment=attachment,
+                message_id=message_id,
+            )
+
+    def append_room_history(
+        self,
+        room_code,
+        display_name,
+        username,
+        text,
+        time_str,
+        is_mine,
+        avatar_color=None,
+        avatar_b64=None,
+        attachment=None,
+        message_id="",
+    ):
+        h_file = self.room_history_file(room_code)
+        history = load_json(h_file, [])
+        if not isinstance(history, list):
+            history = []
+        entry = {
+            "id": message_id or secrets.token_hex(7),
+            "name": display_name,
+            "display_name": display_name,
+            "username": username,
+            "text": text,
+            "time": time_str,
+            "created_at": datetime.now().timestamp(),
+            "is_mine": is_mine,
+            "deleted": False,
+            "avatar_color": avatar_color if (isinstance(avatar_color, str) and avatar_color.strip()) else None,
+            "avatar_b64": avatar_b64 if (isinstance(avatar_b64, str) and avatar_b64.strip()) else None,
+        }
+        if isinstance(attachment, dict) and attachment.get("data_b64"):
+            entry["attachment"] = {
+                "kind": attachment.get("kind", "image"),
+                "name": attachment.get("name", ""),
+                "data_b64": attachment.get("data_b64"),
+            }
+        history.append(entry)
+        del history[:-MAX_HISTORY]
+        try:
+            save_json(h_file, history)
+        except OSError:
+            pass
+
+    def _show_disconnected_ui(self, text="Disconnected"):
+        self.status_dot.setStyleSheet(f"background-color: {DANGER}; border: none; border-radius: 3px;")
+        self.conn_status.setText(text)
+        self.conn_status.setStyleSheet(
+            f"color: {DANGER}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-weight: 500; font-size: 11px;"
+        )
+        self.msg_input.setEnabled(False)
+        self.send_btn.setEnabled(False)
+
+    def on_ws_lost(self, lost_ws=None):
+        if lost_ws is not None and lost_ws is not self.ws:
+            return  # semnal intarziat de la o conexiune veche; conexiunea curenta e buna
+        self.online = False
+        if self._closing or not self.ws_token:
+            self._show_disconnected_ui("Disconnected")
+            return
+        # Prima cadere: reconectare silentioasa (statusul ramane "Connected" daca reuseste imediat).
+        if self._reconnect_attempts >= 1:
+            self._show_disconnected_ui("Reconnecting...")
+        self._schedule_reconnect()
+
+    # --- Auto-reconnect ---
+
+    def _schedule_reconnect(self):
+        if self._closing or self._reconnecting or not self.ws_token:
+            return
+        if self._reconnect_attempts >= 12:
+            self._show_disconnected_ui("Disconnected")
+            return
+        self._reconnecting = True
+        delay_ms = 250 if self._reconnect_attempts == 0 else min(2000 * self._reconnect_attempts, 15000)
+        self._reconnect_attempts += 1
+        QTimer.singleShot(delay_ms, self._start_reconnect)
+
+    def _start_reconnect(self):
+        if self._closing:
+            self._reconnecting = False
+            return
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+        worker = ReconnectWorker(self.ws_token, self.username, self.ws_password)
+        worker.success.connect(self._on_reconnect_ok)
+        worker.failed.connect(self._on_reconnect_failed)
+        self._reconnect_worker = worker
+        worker.start()
+
+    def _on_reconnect_failed(self, reason="network"):
+        self._reconnecting = False
+        if self._closing:
+            return
+        if reason == "auth":
+            self._closing = True
+            QMessageBox.warning(
+                self, "Session expired",
+                "Your session is no longer valid on the server. Please sign in again.",
+            )
+            self.handle_logout()
+            return
+        self._show_disconnected_ui("Reconnecting...")
+        self._schedule_reconnect()
+
+    def _on_reconnect_ok(self, new_ws, new_token=""):
+        self._reconnecting = False
+        if new_token:
+            global API_TOKEN
+            self.ws_token = new_token
+            API_TOKEN = new_token
+        if self._closing:
+            try:
+                new_ws.close()
+            except Exception:
+                pass
+            return
+        self._reconnect_attempts = 0
+        self.ws = new_ws
+        self.receiver = ReceiverThread(self.ws)
+        self.receiver.message_received.connect(self.on_ws_message)
+        self.receiver.connection_lost.connect(self.on_ws_lost)
+        self.receiver.start()
+        self.online = True
+        self.status_dot.setStyleSheet(f"background-color: {SUCCESS}; border: none; border-radius: 3px;")
+        self.conn_status.setText("Connected")
+        self.conn_status.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; background: transparent; border: none;"
+            f" padding: 0px; margin: 0px; font-weight: 500; font-size: 11px;"
+        )
+        self.msg_input.setEnabled(True)
+        self.send_btn.setEnabled(True)
+        self._sync_rooms_with_server()
+
+    # --- Friends Logic ---
+
+    def search_and_request_friend(self):
+        target = self.friend_search_input.text().strip()
+        if not target:
+            return
+        if target.casefold() == self.username.casefold():
+            self.friend_search_status.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.friend_search_status.setText("You cannot send a friend request to yourself.")
+            return
+        if any(f.casefold() == target.casefold() for f in self.friends):
+            self.friend_search_status.setStyleSheet(f"color: {WARNING}; font-size: 12px;")
+            self.friend_search_status.setText(f"{target} is already in your contacts.")
+            return
+
+        self.friend_search_status.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        self.friend_search_status.setText(f"Looking up '{target}'...")
+
+        worker = CheckWorker(target)
+        worker.result.connect(self.on_friend_search_result)
+        self._workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        worker.start()
+
+    def on_friend_search_result(self, target, exists):
+        if exists is None:
+            self.friend_search_status.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.friend_search_status.setText("Unable to reach the server. Please try again.")
+            return
+        if not exists:
+            self.friend_search_status.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.friend_search_status.setText(f"No user found with username '{target}'.")
+            return
+
+        if not any(u.casefold() == target.casefold() for u in self.outgoing_requests):
+            self.outgoing_requests.append(target)
+            self.save_profile()
+
+        try:
+            now = datetime.now().strftime("%H:%M")
+            self.ws.send(json.dumps({"text": f"[FRIEND_REQ:{target}]", "time": now}))
+        except Exception:
+            pass
+        self._ensure_peer_profile(target)
+
+        self.friend_search_input.clear()
+        self.friend_search_status.setStyleSheet(f"color: {SUCCESS}; font-size: 12px;")
+        self.friend_search_status.setText(f"Friend request sent to @{target}.")
+        self.refresh_friends_ui()
+
+    def accept_friend_request(self, sender):
+        self.incoming_requests = [u for u in self.incoming_requests if u.casefold() != sender.casefold()]
+        if not any(f.casefold() == sender.casefold() for f in self.friends):
+            self.friends.append(sender)
+        self.save_profile()
+        try:
+            now = datetime.now().strftime("%H:%M")
+            self.ws.send(json.dumps({"text": f"[FRIEND_ACC:{sender}]", "time": now}))
+        except Exception:
+            pass
+        self.refresh_friends_ui()
+
+    def decline_friend_request(self, sender):
+        self.incoming_requests = [u for u in self.incoming_requests if u.casefold() != sender.casefold()]
+        self.save_profile()
+        self.refresh_friends_ui()
+
+    def remove_friend(self, friend_name):
+        self.friends = [f for f in self.friends if f.casefold() != friend_name.casefold()]
+        self.outgoing_requests = [u for u in self.outgoing_requests if u.casefold() != friend_name.casefold()]
+        self.save_profile()
+        self.refresh_friends_ui()
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                self._clear_layout(item.layout())
+
+    def refresh_friends_ui(self):
+        self._clear_layout(self.incoming_list_layout)
+        self._clear_layout(self.outgoing_list_layout)
+        self._clear_layout(self.friends_list_layout)
+
+        inc_count = len(self.incoming_requests)
+        out_count = len(self.outgoing_requests)
+        fr_count = len(self.friends)
+        self.incoming_badge.setText(str(inc_count))
+        self.outgoing_badge.setText(str(out_count))
+        self.friends_count_badge.setText(str(fr_count))
+
+        if not self.incoming_requests:
+            self.incoming_list_layout.addWidget(make_label("No requests", TEXT_MUTED, size=12))
+        else:
+            for req_user in self.incoming_requests:
+                req_disp, req_color, req_b64 = self._get_peer_appearance(req_user)
+                row_card = QFrame()
+                row_card.setObjectName("subCard")
+                row = QHBoxLayout(row_card)
+                row.setContentsMargins(12, 9, 12, 9)
+                row.setSpacing(10)
+                row.addWidget(make_avatar(req_disp, 32, custom_color=req_color, avatar_b64=req_b64))
+
+                name_col = QVBoxLayout()
+                name_col.setSpacing(1)
+                name_col.addWidget(make_label(req_disp, req_color or TEXT_PRIMARY, weight=600, size=13))
+                name_col.addWidget(make_label(f"@{req_user}", TEXT_MUTED, size=11))
+                row.addLayout(name_col, 1)
+
+                acc_btn = QPushButton("Accept")
+                acc_btn.setObjectName("successBtn")
+                acc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                acc_btn.clicked.connect(lambda _=False, u=req_user: self.accept_friend_request(u))
+
+                dec_btn = QPushButton("Decline")
+                dec_btn.setObjectName("dangerBtn")
+                dec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                dec_btn.clicked.connect(lambda _=False, u=req_user: self.decline_friend_request(u))
+
+                row.addWidget(acc_btn)
+                row.addWidget(dec_btn)
+                self.incoming_list_layout.addWidget(row_card)
+
+        if not self.outgoing_requests:
+            self.outgoing_list_layout.addWidget(make_label("Nothing sent", TEXT_MUTED, size=12))
+        else:
+            for pending in self.outgoing_requests:
+                pend_disp, pend_color, pend_b64 = self._get_peer_appearance(pending)
+                row_card = QFrame()
+                row_card.setObjectName("subCard")
+                row = QHBoxLayout(row_card)
+                row.setContentsMargins(12, 9, 12, 9)
+                row.setSpacing(10)
+                row.addWidget(make_avatar(pend_disp, 32, custom_color=pend_color, avatar_b64=pend_b64))
+
+                name_col = QVBoxLayout()
+                name_col.setSpacing(1)
+                name_col.addWidget(make_label(pend_disp, pend_color or TEXT_PRIMARY, weight=600, size=13))
+                name_col.addWidget(make_label(f"@{pending} · pending", TEXT_MUTED, size=11))
+                row.addLayout(name_col, 1)
+
+                cancel_btn = QPushButton("Cancel")
+                cancel_btn.setObjectName("ghostBtn")
+                cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                cancel_btn.clicked.connect(lambda _=False, u=pending: self.remove_friend(u))
+                row.addWidget(cancel_btn)
+                self.outgoing_list_layout.addWidget(row_card)
+
+        query = self.friends_filter_input.text().strip().casefold() if hasattr(self, "friends_filter_input") else ""
+        filtered_friends = [f for f in self.friends if query in f.casefold()]
+
+        if not filtered_friends:
+            msg = "No results" if query else "No friends yet"
+            self.friends_list_layout.addWidget(make_label(msg, TEXT_MUTED, size=12))
+        else:
+            for fr in filtered_friends:
+                fr_disp, fr_color, fr_b64 = self._get_peer_appearance(fr)
+                row_card = QFrame()
+                row_card.setObjectName("subCard")
+                row = QHBoxLayout(row_card)
+                row.setContentsMargins(12, 9, 12, 9)
+                row.setSpacing(10)
+                row.addWidget(make_avatar(fr_disp, 34, custom_color=fr_color, avatar_b64=fr_b64))
+
+                name_col = QVBoxLayout()
+                name_col.setSpacing(1)
+                name_col.addWidget(make_label(fr_disp, fr_color or TEXT_PRIMARY, weight=600, size=13))
+                name_col.addWidget(make_label(f"@{fr}", TEXT_MUTED, size=11))
+                row.addLayout(name_col, 1)
+
+                rem_btn = QPushButton("Remove")
+                rem_btn.setObjectName("dangerBtn")
+                rem_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                rem_btn.clicked.connect(lambda _=False, u=fr: self.remove_friend(u))
+                row.addWidget(rem_btn)
+                self.friends_list_layout.addWidget(row_card)
+
+    # --- Cleanup & Logout ---
+
+    def close_active_popover(self):
+        pop = self._active_popover
+        self._active_popover = None
+        if pop is None:
+            return
+        try:
+            if hasattr(pop, "cleanup_resources"):
+                pop.cleanup_resources()
+            for card_child in pop.findChildren(UnifiedProfileCardFrame):
+                card_child._anim_timer.stop()
+                card_child._cleanup_media()
+            pop.hide()
+            pop.close()
+            pop.deleteLater()
+        except Exception:
+            pass
+
+    def shutdown_ws(self):
+        self._closing = True
+        self.close_active_popover()
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+        if self.receiver.isRunning():
+            self.receiver.wait(1500)
+
+    def choose_profile_banner(self, gif_only=False):
+        flt = "GIF Animations (*.gif)" if gif_only else "Images & GIFs (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Profile Banner",
+            str(Path.home()),
+            flt,
+        )
+        if not file_path:
+            return
+        kind, b64_str, err = prepare_banner_media(file_path)
+        if err or not b64_str:
+            QMessageBox.warning(self, "Banner Error", err or "Could not load banner.")
+            return
+        self.banner_kind = kind or "image"
+        self.banner_b64 = b64_str
+        self.banner_info_lbl.setText(f"Banner mode: {self.banner_kind} (unsaved)")
+        self._sync_profile_preview()
+
+    def reset_profile_banner(self):
+        self.banner_kind = "color"
+        self.banner_b64 = None
+        self.banner_info_lbl.setText("Banner mode: color")
+        self._sync_profile_preview()
+
+    def _set_gradient_mode(self, mode):
+        if mode in GRADIENT_MODES:
+            self.gradient_cfg["mode"] = mode
+            self._refresh_gradient_controls_ui()
+            self._sync_profile_preview()
+
+    def _set_gradient_effect(self, effect):
+        if effect in GRADIENT_EFFECTS:
+            self.gradient_cfg["effect"] = effect
+            if self.gradient_cfg["mode"] == "none":
+                self.gradient_cfg["mode"] = "static"
+            self._refresh_gradient_controls_ui()
+            self._sync_profile_preview()
+
+    def _pick_gradient_color(self, idx):
+        colors = list(self.gradient_cfg.get("colors") or DEFAULT_GRADIENT_COLORS)
+        while len(colors) < 3:
+            colors.append("#5e6ad2")
+        current = QColor(colors[idx])
+        chosen = QColorDialog.getColor(current, self, f"Choose Gradient Color {idx + 1}")
+        if chosen.isValid():
+            colors[idx] = chosen.name().lower()
+            self.gradient_cfg["colors"] = colors
+            if self.gradient_cfg["mode"] == "none":
+                self.gradient_cfg["mode"] = "static"
+            self._refresh_gradient_controls_ui()
+            self._sync_profile_preview()
+
+    def _apply_gradient_palette(self, colors):
+        if not isinstance(colors, list) or len(colors) < 2:
+            return
+        self.gradient_cfg["colors"] = [str(c).lower() for c in colors[:3]]
+        if self.gradient_cfg.get("mode") == "none":
+            self.gradient_cfg["mode"] = "static"
+        self._refresh_gradient_controls_ui()
+        self._sync_profile_preview()
+
+    def _refresh_gradient_controls_ui(self):
+        if not hasattr(self, "_grad_mode_btns"):
+            return
+        cur_mode = self.gradient_cfg.get("mode", "none")
+        cur_eff = self.gradient_cfg.get("effect", "smooth")
+        for m, btn in self._grad_mode_btns.items():
+            btn.setChecked(m == cur_mode)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {ACCENT if m == cur_mode else BG_BASE};"
+                f" color: {'#ffffff' if m == cur_mode else TEXT_SECONDARY};"
+                f" border: 1px solid {ACCENT if m == cur_mode else BORDER_STRONG};"
+                f" border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; }}"
+            )
+        for ef, btn in self._grad_effect_btns.items():
+            btn.setChecked(ef == cur_eff)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {BG_ELEVATED if ef == cur_eff else BG_BASE};"
+                f" color: {ACCENT_HOVER if ef == cur_eff else TEXT_SECONDARY};"
+                f" border: 1px solid {ACCENT if ef == cur_eff else BORDER_STRONG};"
+                f" border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600; }}"
+            )
+        colors = self.gradient_cfg.get("colors") or DEFAULT_GRADIENT_COLORS
+        for i, btn in enumerate(getattr(self, "_grad_color_btns", [])):
+            c_hex = colors[i] if i < len(colors) else "#5e6ad2"
+            btn.setStyleSheet(
+                f"background-color: {c_hex}; color: #ffffff; border: 1px solid {BORDER_STRONG};"
+                f" border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 600;"
+            )
+
+    def _sync_banner_and_gradient_preview(self):
+        if hasattr(self, "preview_unified_card"):
+            self.preview_unified_card.set_appearance(
+                banner_color=self.banner_color,
+                banner_kind=self.banner_kind,
+                banner_b64=self.banner_b64,
+                accent_color=self.avatar_color,
+                gradient_cfg=self.gradient_cfg,
+            )
+
+        if hasattr(self, "banner_info_lbl"):
+            self.banner_info_lbl.setText(
+                f"Banner: {self.banner_kind} · Gradient: {self.gradient_cfg.get('mode', 'none')} ({self.gradient_cfg.get('effect', 'smooth')})"
+            )
+
+    def send_ping_notification(self, target_username=None):
+        room_code = self.active_room_code or "GLOBAL-0001"
+        payload = {
+            "type": "ping",
+            "room_code": room_code,
+            "target_username": target_username,
+            "note": f"Ping from {self.display_name}",
+            "time": datetime.now().strftime("%H:%M"),
+            "display_name": self.display_name,
+        }
+        try:
+            self.ws.send(json.dumps(payload))
+        except Exception:
+            pass
+        if target_username:
+            self._show_ping_alert(f"Ping sent to @{target_username} in #{room_code}")
+        else:
+            self._show_ping_alert(f"Pinged #{room_code} ({self.display_name})")
+
+    def _show_ping_alert(self, msg_text):
+        try:
+            QApplication.beep()
+        except Exception:
+            pass
+        if hasattr(self, "ping_banner") and hasattr(self, "ping_banner_lbl"):
+            self.ping_banner_lbl.setText(msg_text)
+            self.ping_banner.setVisible(True)
+            QTimer.singleShot(4200, lambda: self.ping_banner.setVisible(False))
+
+    def request_delete_message(self, message_id):
+        if not message_id:
+            return
+        room_code = self.active_room_code or "GLOBAL-0001"
+        try:
+            self.ws.send(json.dumps({
+                "type": "delete_message",
+                "action": "delete",
+                "id": message_id,
+                "message_id": message_id,
                 "room_code": room_code,
-                "created_at": now_ts,
-            })
+            }))
+        except Exception:
+            pass
+        self._apply_remote_message_deleted(message_id, room_code, self.username)
 
-            if mentions:
-                async with state_lock:
-                    room_subscribers = {
-                        str(meta.get("name", "")).casefold()
-                        for meta in clients.values()
-                        if room_code in meta.get("rooms", set())
-                    }
-                for mentioned_user in mentions:
-                    if mentioned_user.casefold() != user_lower and mentioned_user.casefold() in room_subscribers:
-                        await send_to_user(mentioned_user, {
-                            "type": "ping",
-                            "ping_id": uuid.uuid4().hex[:12],
-                            "room_code": room_code,
-                            "message_id": msg_id,
-                            "from_user": name,
-                            "from_display_name": display_name,
-                            "target_username": mentioned_user,
-                            "note": clean_text[:200],
-                            "time": time_str,
-                            "created_at": now_ts,
-                        })
+    def _apply_remote_message_deleted(self, message_id, room_code=None, deleted_by=""):
+        if not message_id:
+            return
+        for i in range(self.messages_layout.count()):
+            item = self.messages_layout.itemAt(i)
+            w = item.widget() if item else None
+            if isinstance(w, MessageRow) and getattr(w, "message_id", "") == message_id:
+                w.mark_deleted()
+                self.messages_layout.invalidate()
+                self.msg_container.adjustSize()
+        target_rooms = [room_code] if room_code else [r.get("code") for r in self.rooms if isinstance(r, dict)]
+        if "GLOBAL-0001" not in target_rooms:
+            target_rooms.append("GLOBAL-0001")
+        for rc in target_rooms:
+            if not rc:
+                continue
+            h_file = self.room_history_file(rc)
+            hist = load_json(h_file, [])
+            if isinstance(hist, list):
+                changed = False
+                for entry in hist:
+                    if isinstance(entry, dict) and (
+                        entry.get("id") == message_id or entry.get("message_id") == message_id
+                    ):
+                        entry["deleted"] = True
+                        entry["deleted_by"] = deleted_by
+                        entry["text"] = ""
+                        entry.pop("attachment", None)
+                        changed = True
+                if changed:
+                    try:
+                        save_json(h_file, hist)
+                    except OSError:
+                        pass
 
-    except WebSocketDisconnect:
-        pass
-    finally:
-        async with state_lock:
-            clients.pop(websocket, None)
-            ws_rate_state.pop(user_lower, None)
-        print(f"{name} s-a deconectat ({session_id}). Sockets active: {len(clients)}")
-        await _broadcast_presence()
+    def open_user_profile_card(self, username, anchor_widget=None, force_refresh=False):
+        uname = (username or "").strip()
+        if not uname:
+            return
+        if uname.casefold() == self.username.casefold():
+            prof = {
+                "username": self.username,
+                "display_name": self.display_name,
+                "status_note": self.status_note,
+                "bio": self.bio_text,
+                "avatar_color": self.avatar_color,
+                "avatar_b64": self.avatar_b64,
+                "banner_color": self.banner_color,
+                "banner_kind": self.banner_kind,
+                "banner_b64": self.banner_b64,
+                "gradient": self.gradient_cfg,
+            }
+        else:
+            prof = self.peer_profiles.get(uname.casefold()) or {
+                "username": uname,
+                "display_name": uname,
+                "status_note": "Member",
+                "bio": "",
+                "avatar_color": default_color_for(uname),
+                "avatar_b64": self.peer_avatars.get(uname.casefold()),
+                "banner_color": DEFAULT_BANNER_COLOR,
+                "banner_kind": "color",
+                "banner_b64": None,
+                "gradient": normalize_gradient_cfg(None),
+            }
+
+        prev_pos = None
+        if self._active_popover is not None:
+            try:
+                if (
+                    (not force_refresh)
+                    and getattr(self._active_popover, "username", "").casefold() == uname.casefold()
+                    and self._active_popover.isVisible()
+                ):
+                    self.close_active_popover()
+                    return
+                if force_refresh:
+                    prev_pos = getattr(self._active_popover, "_last_global_pos", None)
+            except RuntimeError:
+                pass
+            self.close_active_popover()
+
+        # Profilul e deja in cache si ramane la zi prin evenimentele "profile_updated";
+        # evitam cererea (profilul poate avea MB cu banner) ca sa nu incarcam conexiunea.
+        _cached = self.peer_profiles.get(uname.casefold())
+        if (not force_refresh) and uname.casefold() != self.username.casefold() and not _cached:
+            try:
+                self.ws.send(json.dumps({"type": "get_profile", "username": uname}))
+            except Exception:
+                pass
+        is_on = any(u.casefold() == uname.casefold() for u in getattr(self, "online_users", []))
+        pop = InlineProfilePopover(prof, is_online=is_on, parent=self)
+        pop._anchor_widget = anchor_widget
+        if prev_pos is not None:
+            pop._last_global_pos = prev_pos
+        pop.ping_requested.connect(lambda target_u: self.send_ping_notification(target_username=target_u))
+        pop.mention_requested.connect(self.insert_mention)
+        self._active_popover = pop
+        pop.popup_near(anchor_widget)
+
+    def handle_logout(self):
+        self.save_profile()
+        self.shutdown_ws()
+        self.logged_out.emit()
+
+
+# ---------- Splash / Auto-Login Screen ----------
+
+class SplashScreen(GlowBackground):
+    def __init__(self, username="Connecting..."):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(14)
+
+        logo_tile = QLabel()
+        logo_tile.setFixedSize(76, 76)
+        logo_tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_tile.setPixmap(make_vector_icon("logo", size=42).pixmap(42, 42))
+        logo_tile.setStyleSheet(
+            f"background-color: {ACCENT_SUBTLE}; border: 1px solid rgba(94, 106, 210, 0.40); border-radius: 22px;"
+        )
+        logo_row = QHBoxLayout()
+        logo_row.addStretch()
+        logo_row.addWidget(logo_tile)
+        logo_row.addStretch()
+
+        title = make_label("MultiChat", TEXT_PRIMARY, weight=800, size=26)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        spin_row = QHBoxLayout()
+        spin_row.addStretch()
+        spin_row.addWidget(Spinner(40))
+        spin_row.addStretch()
+
+        self.sub = make_label(f"Signing in as @{username}", TEXT_SECONDARY, size=13)
+        self.sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.hint = make_label("", TEXT_MUTED, size=12)
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint.setWordWrap(True)
+
+        layout.addLayout(logo_row)
+        layout.addWidget(title)
+        layout.addSpacing(10)
+        layout.addLayout(spin_row)
+        layout.addSpacing(4)
+        layout.addWidget(self.sub)
+        layout.addWidget(self.hint)
+
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.timeout.connect(
+            lambda: self.hint.setText("The server is waking up. This can take up to a minute on the first start.")
+        )
+        self._hint_timer.start(6000)
+
+
+# ---------- Main Application Window ----------
+
+class MainWindow(QStackedWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MultiChat")
+        self.setWindowIcon(make_vector_icon("logo", size=24))
+
+        self.settings = load_json(SETTINGS_FILE, {})
+        if not isinstance(self.settings, dict):
+            self.settings = {}
+        self.session = load_json(SESSION_FILE, {})
+        if not isinstance(self.session, dict):
+            self.session = {}
+
+        width = size_setting(self.settings, "width", 1120)
+        height = size_setting(self.settings, "height", 740)
+        self.resize(width, height)
+        self.setMinimumSize(460, 520)
+
+        self.landing = LandingPage()
+        self.landing.open_auth.connect(self.open_auth_dialog)
+        self.addWidget(self.landing)
+
+        self.dashboard = None
+        self._auto_worker = None
+        self._active_auth_dialog = None
+
+        saved_user = self.session.get("username") if isinstance(self.session.get("username"), str) else ""
+        saved_token = self.session.get("token") if isinstance(self.session.get("token"), str) else ""
+        saved_pw = self.session.get("password") if isinstance(self.session.get("password"), str) else ""
+
+        if saved_user and (saved_token or saved_pw):
+            self.splash = SplashScreen(saved_user)
+            self.addWidget(self.splash)
+            self.setCurrentWidget(self.splash)
+            self._auto_worker = AutoLoginWorker(saved_user, token=saved_token, password=saved_pw)
+            self._auto_worker.success.connect(self._on_auto_login_success)
+            self._auto_worker.failed.connect(self._on_auto_login_failed)
+            self._auto_worker.start()
+        else:
+            self.splash = None
+            self.setCurrentWidget(self.landing)
+            QTimer.singleShot(0, lambda: fade_in_widget(self.landing, 520))
+
+    def _clear_splash(self):
+        if self.splash is not None:
+            self.removeWidget(self.splash)
+            self.splash.deleteLater()
+            self.splash = None
+
+    def _on_auto_login_success(self, username, ws, token):
+        self._auto_worker = None
+        self._clear_splash()
+        self.on_authenticated(username, ws, token=token)
+
+    def _on_auto_login_failed(self, _reason):
+        self._auto_worker = None
+        self._clear_splash()
+        self.setCurrentWidget(self.landing)
+        fade_in_widget(self.landing, 420)
+
+    def open_auth_dialog(self, mode):
+        if self._active_auth_dialog is not None:
+            try:
+                self._active_auth_dialog.raise_()
+                self._active_auth_dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._active_auth_dialog = None
+
+        last_user = self.session.get("username") if isinstance(self.session.get("username"), str) else ""
+        dlg = AuthDialog(initial_mode=mode, saved_name=last_user, parent=self)
+        dlg.authenticated.connect(self.on_authenticated)
+        self._active_auth_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._active_auth_dialog = None
+
+    def on_authenticated(self, username, ws, token="", password=""):
+        self._clear_splash()
+        global API_TOKEN
+        API_TOKEN = token or API_TOKEN
+        self.session["username"] = username
+        if token:
+            self.session["token"] = token
+        if password:
+            self.session["password"] = password
+        try:
+            save_json(SESSION_FILE, self.session)
+        except OSError:
+            pass
+
+        if self.dashboard is not None:
+            self.removeWidget(self.dashboard)
+            self.dashboard.deleteLater()
+            self.dashboard = None
+
+        self.dashboard = DashboardPage(username, ws)
+        self.dashboard.ws_token = token or ""
+        self.dashboard.ws_password = str(self.session.get("password") or "")
+        self.dashboard.logged_out.connect(self.on_logged_out)
+        self.addWidget(self.dashboard)
+        self.setCurrentWidget(self.dashboard)
+        fade_in_widget(self.dashboard, 480)
+        self.setWindowTitle(f"MultiChat — {username}")
+
+    def on_logged_out(self):
+        self.session.pop("token", None)
+        self.session.pop("password", None)
+        try:
+            save_json(SESSION_FILE, self.session)
+        except OSError:
+            pass
+        if self.dashboard is not None:
+            self.removeWidget(self.dashboard)
+            self.dashboard.deleteLater()
+            self.dashboard = None
+        self.setWindowTitle("MultiChat")
+        self.setCurrentWidget(self.landing)
+        fade_in_widget(self.landing, 420)
+
+    def save_window_size(self):
+        if not self.isMaximized() and not self.isFullScreen():
+            self.settings["width"] = self.width()
+            self.settings["height"] = self.height()
+            try:
+                save_json(SETTINGS_FILE, self.settings)
+            except OSError:
+                pass
+
+    def closeEvent(self, event):
+        if self._auto_worker is not None and self._auto_worker.isRunning():
+            self._auto_worker.wait(1500)
+        self.save_window_size()
+        if self.dashboard is not None:
+            self.dashboard.save_profile()
+            self.dashboard.shutdown_ws()
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setPalette(make_dark_palette())
+    app.setStyleSheet(GLOBAL_STYLESHEET)
+
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
