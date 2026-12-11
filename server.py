@@ -20,6 +20,7 @@ NAME_RE = re.compile(r"^[\w.\-]{3,20}$")  # litere (și diacritice), cifre, _ . 
 MIN_PASSWORD = 6
 MAX_PASSWORD = 100
 MAX_TEXT = 1000
+MAX_AVATAR_B64 = 350_000
 
 app = FastAPI()
 clients = {}   # websocket -> nume
@@ -184,11 +185,31 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             time_str = data.get("time")
             if not isinstance(time_str, str) or len(time_str) > 8:
                 time_str = ""
+            display_name = data.get("display_name")
+            if not isinstance(display_name, str) or not display_name.strip():
+                display_name = name
+            else:
+                display_name = display_name.strip()[:32]
+            avatar_b64 = data.get("avatar_b64")
+            if not isinstance(avatar_b64, str) or not avatar_b64.strip() or len(avatar_b64) > MAX_AVATAR_B64:
+                avatar_b64 = None
+            else:
+                avatar_b64 = avatar_b64.strip()
             # numele vine din cont, nu din mesaj, deci nu poate fi falsificat
-            message = json.dumps({"name": name, "text": text, "time": time_str}, ensure_ascii=False)
+            message = json.dumps(
+                {
+                    "name": name,
+                    "display_name": display_name,
+                    "text": text,
+                    "time": time_str,
+                    "avatar_b64": avatar_b64,
+                },
+                ensure_ascii=False,
+            )
             await broadcast(message, exclude=websocket)
     except WebSocketDisconnect:
         pass
     finally:
         clients.pop(websocket, None)
         print(f"{name} s-a deconectat. Conectați: {len(clients)}")
+```[cite: 21, 22]
