@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -15,10 +16,206 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-# Baza de date SQLite. Pe Render gratuit, setarea DB_PATH pe un disc persistent
-# (ex. /var/data/users.db) păstrează datele între restart/redeploy; dacă nu există
-# disc persistent, folosim users.db local.
+# ---------- Baza de date ----------
+# PERSISTENTA CONTURILOR:
+#  * Pe Render (plan gratuit) discul local se sterge la fiecare restart/redeploy, deci
+#    un fisier SQLite local (users.db) pierde toate conturile.
+#  * Solutia: seteaza variabila de mediu DATABASE_URL catre un Postgres extern
+#    (Neon, Supabase etc.). Daca DATABASE_URL exista, serverul foloseste Postgres;
+#    altfel foloseste SQLite local (DB_PATH) - bun doar pentru testare locala sau
+#    pentru un disc persistent platit (ex. DB_PATH=/var/data/users.db).
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+USE_PG = bool(DATABASE_URL)
 DB_PATH = os.environ.get("DB_PATH", "users.db")
+PG_POOL_MIN = int(os.environ.get("PG_POOL_MIN", "2"))
+PG_POOL_MAX = int(os.environ.get("PG_POOL_MAX", "10"))
+
+if USE_PG:
+    import psycopg2
+    import psycopg2.pool
+
+    DB_INTEGRITY_ERRORS: Tuple[type, ...] = (sqlite3.IntegrityError, psycopg2.IntegrityError)
+else:
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+    if os.environ.get("RENDER"):
+        print(
+            "ATENTIE: ruleaza pe Render fara DATABASE_URL -> conturile se pierd la restart! "
+            "Seteaza DATABASE_URL (Postgres extern) sau DB_PATH pe un disc persistent."
+        )
+
+
+class _PgRow:
+    """Rand compatibil cu sqlite3.Row: acces prin nume SAU index."""
+
+    __slots__ = ("_idx", "_vals")
+
+    def __init__(self, idx: Dict[str, int], vals: Tuple[Any, ...]):
+        self._idx = idx
+        self._vals = tuple(bytes(v) if isinstance(v, memoryview) else v for v in vals)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self._vals[self._idx[key]]
+        return self._vals[key]
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def __len__(self):
+        return len(self._vals)
+
+    def keys(self):
+        return list(self._idx.keys())
+
+
+class _PgCursor:
+    def __init__(self, cur):
+        self._cur = cur
+        self._idx: Optional[Dict[str, int]] = None
+
+    def _wrap(self, row):
+        if self._idx is None:
+            self._idx = {d[0]: i for i, d in enumerate(self._cur.description)}
+        return _PgRow(self._idx, row)
+
+    def fetchone(self):
+        if self._cur.description is None:
+            return None
+        row = self._cur.fetchone()
+        return None if row is None else self._wrap(row)
+
+    def fetchall(self):
+        if self._cur.description is None:
+            return []
+        return [self._wrap(r) for r in self._cur.fetchall()]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+
+_PG_POOL = None
+_PG_POOL_LOCK = threading.Lock()
+_PG_SLOTS = threading.BoundedSemaphore(PG_POOL_MAX)
+_PG_LAST_USED: Dict[int, float] = {}
+
+
+def _pg_pool():
+    global _PG_POOL
+    with _PG_POOL_LOCK:
+        if _PG_POOL is None:
+            _PG_POOL = psycopg2.pool.ThreadedConnectionPool(
+                PG_POOL_MIN,
+                PG_POOL_MAX,
+                dsn=DATABASE_URL,
+                connect_timeout=15,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
+            )
+        return _PG_POOL
+
+
+def _to_pg_sql(sql: str, has_params: bool) -> Optional[str]:
+    """Traduce SQL-ul scris pentru SQLite in dialect Postgres (None = comanda ignorata)."""
+    q = sql.strip()
+    if q.upper().startswith("PRAGMA"):
+        return None
+    ignore = False
+    if re.match(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO\b", q):
+        q = re.sub(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", q)
+        ignore = True
+    q = re.sub(r"(?i)INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", q)
+    q = re.sub(r"\bBLOB\b", "BYTEA", q)
+    q = re.sub(r"\bREAL\b", "DOUBLE PRECISION", q)
+    q = re.sub(r"\browid\b", "seq", q)
+    if has_params:
+        q = q.replace("%", "%%").replace("?", "%s")
+    if ignore:
+        q += " ON CONFLICT DO NOTHING"
+    return q
+
+
+class _PgConn:
+    """Conexiune Postgres din pool, cu aceeasi interfata folosita de restul codului
+    (execute / with conn: commit / closing(conn))."""
+
+    def __init__(self) -> None:
+        _PG_SLOTS.acquire()
+        try:
+            self._raw = self._checkout()
+        except BaseException:
+            _PG_SLOTS.release()
+            raise
+        self._closed = False
+
+    @staticmethod
+    def _checkout():
+        pool = _pg_pool()
+        for _ in range(4):
+            raw = pool.getconn()
+            ok = not raw.closed
+            if ok and time.monotonic() - _PG_LAST_USED.get(id(raw), 0.0) > 20:
+                try:  # conexiunea a stat inactiva: verificam ca mai e vie
+                    cur = raw.cursor()
+                    cur.execute("SELECT 1")
+                    cur.close()
+                    raw.rollback()
+                except Exception:
+                    ok = False
+            if ok:
+                return raw
+            try:
+                pool.putconn(raw, close=True)
+            except Exception:
+                pass
+        raise RuntimeError("Nu m-am putut conecta la baza de date Postgres.")
+
+    def execute(self, sql: str, params=()):
+        cur = self._raw.cursor()
+        q = _to_pg_sql(sql, bool(params))
+        if q is not None:
+            cur.execute(q, tuple(params) if params else None)
+        return _PgCursor(cur)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self._raw.commit()
+        else:
+            try:
+                self._raw.rollback()
+            except Exception:
+                pass
+        return False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        raw = self._raw
+        try:
+            if not raw.closed:
+                raw.rollback()
+        except Exception:
+            pass
+        _PG_LAST_USED[id(raw)] = time.monotonic()
+        try:
+            _pg_pool().putconn(raw, close=bool(raw.closed))
+        except Exception:
+            pass
+        finally:
+            _PG_SLOTS.release()
+
 
 NAME_RE = re.compile(r"^[\w.\-]{3,20}$")  # litere (și diacritice), cifre, _ . -
 ROOM_CODE_RE = re.compile(r"^[A-Z0-9\-]{4,20}$")
@@ -50,9 +247,9 @@ ws_rate_state: Dict[str, Dict[str, List[float]]] = {}
 state_lock = asyncio.Lock()
 
 
-# ---------- Baza de date ----------
-
-def db() -> sqlite3.Connection:
+def db() -> Any:
+    if USE_PG:
+        return _PgConn()
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -60,16 +257,20 @@ def db() -> sqlite3.Connection:
     return conn
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+def _ensure_column(conn: Any, table: str, column: str, ddl: str) -> None:
+    if USE_PG:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl}")
+        return
     cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
 def init_db() -> None:
-    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
+    if not USE_PG:
+        db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
     with closing(db()) as conn, conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -125,6 +326,9 @@ def init_db() -> None:
                 deleted_by TEXT
             )"""
         )
+        if USE_PG:
+            # echivalent pentru rowid din SQLite (ordine stabila a mesajelor)
+            conn.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_room_time ON messages(room_code, created_at)")
 
         conn.execute(
@@ -880,7 +1084,7 @@ async def health():
 
     try:
         await asyncio.to_thread(_ping_db)
-        return {"status": "healthy", "timestamp": time.time()}
+        return {"status": "healthy", "db": "postgres" if USE_PG else "sqlite", "timestamp": time.time()}
     except Exception as exc:
         raise HTTPException(503, f"Baza de date indisponibilă: {exc}")
 
@@ -946,7 +1150,7 @@ async def register(creds: Credentials, request: Request):
 
     try:
         token, profile = await asyncio.to_thread(_create_user)
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERRORS:
         await asyncio.to_thread(record_fail, "", client_ip)
         raise HTTPException(409, "Numele este deja folosit.")
 
