@@ -380,6 +380,16 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_lower)")
 
+        # Poza camerei (partajata de toti membrii)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS room_avatars (
+                room_code TEXT PRIMARY KEY,
+                avatar_b64 TEXT NOT NULL,
+                updated_by TEXT,
+                updated_at REAL NOT NULL
+            )"""
+        )
+
 
 init_db()
 
@@ -810,6 +820,24 @@ def db_get_room_members(room_code: str) -> List[str]:
     for r in rows:
         unique.setdefault(str(r[0]), str(r[1]))
     return sorted(unique.values(), key=lambda x: x.casefold())
+
+
+def db_get_room_avatar(room_code: str) -> Optional[str]:
+    with closing(db()) as conn:
+        row = conn.execute("SELECT avatar_b64 FROM room_avatars WHERE room_code = ?", (room_code,)).fetchone()
+    return row["avatar_b64"] if row else None
+
+
+def db_set_room_avatar(room_code: str, avatar_b64: Optional[str], username: str) -> None:
+    with closing(db()) as conn:
+        with conn:
+            if avatar_b64:
+                conn.execute(
+                    "INSERT OR REPLACE INTO room_avatars (room_code, avatar_b64, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+                    (room_code, avatar_b64, username, time.time()),
+                )
+            else:
+                conn.execute("DELETE FROM room_avatars WHERE room_code = ?", (room_code,))
 
 
 async def _announce_new_member(username: str, new_rooms: List[str]) -> None:
@@ -1406,6 +1434,21 @@ async def get_room_members(
     return {"room_code": code, "members": members}
 
 
+@app.get("/rooms/{room_code}/avatar")
+async def get_room_avatar(
+    room_code: str,
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    """Poza camerei (None daca nu are)."""
+    await asyncio.to_thread(require_auth_user, authorization, token)
+    code = (room_code or "").strip().upper()
+    if not ROOM_CODE_RE.match(code):
+        raise HTTPException(400, "Cod de cameră invalid.")
+    avatar = await asyncio.to_thread(db_get_room_avatar, code)
+    return {"room_code": code, "avatar_b64": avatar}
+
+
 @app.post("/messages/delete")
 async def delete_message_http(payload: DeleteMessagePayload):
     """Șterge un mesaj după ID și anunță doar clienții din camera respectivă."""
@@ -1895,6 +1938,30 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                     fb_room,
                     text_hint=text_hint,
                     time_hint=time_hint,
+                )
+                continue
+
+            if msg_type == "room_avatar_set":
+                rc = str(data.get("room_code") or "").strip().upper()
+                if not ROOM_CODE_RE.match(rc):
+                    continue
+                async with state_lock:
+                    in_room = websocket in clients and rc in clients[websocket].get("rooms", set())
+                if not in_room:
+                    continue
+                if not await allow_ws_action(name.casefold(), "profile", max_calls=6, window_sec=15.0):
+                    continue
+                raw_av = data.get("avatar_b64")
+                if isinstance(raw_av, str) and raw_av.strip():
+                    clean_av = sanitize_media_b64(raw_av, MAX_AVATAR_B64, allowed_kinds={"image"})
+                    if not clean_av:
+                        continue
+                else:
+                    clean_av = None
+                await asyncio.to_thread(db_set_room_avatar, rc, clean_av, name)
+                await broadcast_to_room(
+                    rc,
+                    {"type": "room_avatar_updated", "room_code": rc, "avatar_b64": clean_av, "by": name},
                 )
                 continue
 
