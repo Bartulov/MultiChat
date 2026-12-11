@@ -39,7 +39,7 @@ DEFAULT_BANNER_COLOR = "#1f2430"
 ALLOWED_GRADIENT_MODES = {"none", "static", "animated"}
 ALLOWED_GRADIENT_EFFECTS = {"smooth", "pulse", "wave", "aurora"}
 
-app = FastAPI(title="MultiChat Realtime Server", version="2.0.0")
+app = FastAPI(title="MultiChat Realtime Server", version="2.1.0")
 
 # Conexiuni active: websocket -> {"name": str, "session_id": str, "rooms": set[str], "connected_at": float}
 clients: Dict[WebSocket, Dict[str, Any]] = {}
@@ -92,7 +92,6 @@ def init_db() -> None:
                 updated_at REAL NOT NULL DEFAULT 0
             )"""
         )
-        # Migrări automate dacă baza de date exista deja dintr-o versiune anterioară
         _ensure_column(conn, "users", "display_name", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "users", "status_note", "TEXT NOT NULL DEFAULT 'Available'")
         _ensure_column(conn, "users", "bio", "TEXT NOT NULL DEFAULT ''")
@@ -285,7 +284,7 @@ def _row_to_profile(row: sqlite3.Row) -> Dict[str, Any]:
             "effect": g_effect,
             "colors": grad_colors,
         },
-        "updated_at": row["updated_at"] or 0,
+        "updated_at": float(row["updated_at"] or 0),
     }
 
 
@@ -298,6 +297,22 @@ def get_user_profile(username: str) -> Optional[Dict[str, Any]]:
     if not row:
         return None
     return _row_to_profile(row)
+
+
+def list_all_profiles() -> List[Dict[str, Any]]:
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY name ASC").fetchall()
+    return [_row_to_profile(r) for r in rows]
+
+
+def _build_profile_event(username: str, profile: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "type": "profile_updated",
+        "username": username,
+        "display_name": profile["display_name"],
+        "avatar_b64": profile["avatar_b64"],
+        "profile": profile,
+    }
 
 
 def _message_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -462,7 +477,7 @@ async def home():
     online_users = await _online_usernames_snapshot()
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "online": len(online_users),
         "active_sockets": len(clients),
         "online_users": online_users,
@@ -549,6 +564,16 @@ def login(creds: Credentials):
     return {"name": row["name"], "token": token, "profile": _row_to_profile(row)}
 
 
+@app.get("/profiles")
+def read_all_profiles():
+    """Returnează profilurile tuturor utilizatorilor înregistrați pentru sincronizare la pornire."""
+    profiles = list_all_profiles()
+    return {
+        "profiles": profiles,
+        "by_username": {p["username"].casefold(): p for p in profiles},
+    }
+
+
 @app.get("/profile/{username}")
 def read_profile(username: str):
     """Returnează profilul complet al unui utilizator (avatar, banner, gradient, bio, status)."""
@@ -614,7 +639,7 @@ async def update_profile(payload: ProfileUpdatePayload):
                 banner_kind = payload.banner_kind
             elif san_ban:
                 banner_kind = "image"
-            elif not san_ban:
+            else:
                 banner_kind = "color"
         if payload.banner_kind in ("color", "image", "gif"):
             if payload.banner_kind == "color":
@@ -673,11 +698,7 @@ async def update_profile(payload: ProfileUpdatePayload):
         )
 
     updated_profile = get_user_profile(username)
-    await broadcast_all({
-        "type": "profile_updated",
-        "username": username,
-        "profile": updated_profile,
-    })
+    await broadcast_all(_build_profile_event(username, updated_profile))
     return {"status": "ok", "profile": updated_profile}
 
 
@@ -785,8 +806,6 @@ async def send_ping_http(payload: PingPayload):
 
 # ---------- WebSocket Realtime ----------
 
-
-
 def _resolve_message_for_delete(
     conn: sqlite3.Connection,
     clean_id: str,
@@ -805,7 +824,6 @@ def _resolve_message_for_delete(
     clean_time = (time_hint or "").strip()
 
     if clean_hint:
-        # Caută mesaje trimise de același expeditor în cameră (sau oriunde dacă room_code e fallback)
         if clean_time:
             candidates = conn.execute(
                 """SELECT * FROM messages
@@ -828,6 +846,7 @@ def _resolve_message_for_delete(
             return candidates[0], True
 
     return None, False
+
 
 async def _handle_delete_message(
     websocket: WebSocket,
@@ -870,7 +889,6 @@ async def _handle_delete_message(
     if not found:
         if not clean_id and not (text_hint or "").strip():
             return
-        # Chiar dacă mesajul era doar local/efemer sau dinainte de sincronizare, transmitem evenimentul către clienți
         event_payload = {
             "type": "message_deleted",
             "message_id": resolved_id,
@@ -943,7 +961,6 @@ async def _handle_ping_event(
 
     if target:
         await send_to_user(target, ping_payload)
-        # Confirmare către expeditor
         await _send_safe(websocket, ping_payload)
     else:
         await broadcast_all(ping_payload)
@@ -954,7 +971,7 @@ async def _handle_profile_sync_ws(
     sender_name: str,
     data: Dict[str, Any],
 ) -> None:
-    """Permite actualizarea profilului direct prin WebSocket fără restart sau endpoint separat."""
+    """Permite actualizarea profilului direct prin WebSocket și anunță toți clienții."""
     current = get_user_profile(sender_name)
     if not current:
         return
@@ -977,8 +994,9 @@ async def _handle_profile_sync_ws(
 
     if data.get("clear_avatar"):
         avatar_b64 = None
-    elif "avatar_b64" in data:
-        avatar_b64 = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
+    elif "avatar_b64" in data and data.get("avatar_b64") is not None:
+        san_av = sanitize_media_b64(data.get("avatar_b64"), MAX_AVATAR_B64)
+        avatar_b64 = san_av if san_av else current["avatar_b64"]
     else:
         avatar_b64 = current["avatar_b64"]
 
@@ -986,8 +1004,9 @@ async def _handle_profile_sync_ws(
     if data.get("clear_banner"):
         banner_b64 = None
         banner_kind = "color"
-    elif "banner_b64" in data:
-        banner_b64 = sanitize_media_b64(data.get("banner_b64"), MAX_BANNER_B64)
+    elif "banner_b64" in data and data.get("banner_b64") is not None:
+        san_ban = sanitize_media_b64(data.get("banner_b64"), MAX_BANNER_B64)
+        banner_b64 = san_ban if san_ban else current["banner_b64"]
         requested_kind = data.get("banner_kind")
         if banner_b64 and requested_kind in ("image", "gif"):
             banner_kind = requested_kind
@@ -1054,11 +1073,7 @@ async def _handle_profile_sync_ws(
         )
 
     updated = get_user_profile(sender_name)
-    await broadcast_all({
-        "type": "profile_updated",
-        "username": sender_name,
-        "profile": updated,
-    })
+    await broadcast_all(_build_profile_event(sender_name, updated))
     await _send_safe(websocket, {"type": "profile_saved", "profile": updated})
 
 
@@ -1086,6 +1101,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
         "username": name,
         "session_id": session_id,
         "profile": prof,
+        "profiles": list_all_profiles(),
     })
     await _broadcast_presence()
 
@@ -1101,7 +1117,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
 
             msg_type = str(data.get("type") or "chat").strip()
 
-            # 1. Ștergere mesaj în timp real
             if msg_type in ("delete_message", "message_delete"):
                 msg_id = str(
                     data.get("message_id")
@@ -1122,17 +1137,14 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 )
                 continue
 
-            # 2. Ping pe chat sau către un utilizator
             if msg_type == "ping":
                 await _handle_ping_event(websocket, name, data)
                 continue
 
-            # 3. Actualizare profil live prin WebSocket
             if msg_type in ("profile_update", "update_profile"):
                 await _handle_profile_sync_ws(websocket, name, data)
                 continue
 
-            # 4. Cerere profil proaspăt pentru un utilizator
             if msg_type == "get_profile":
                 target_u = str(data.get("username") or "").strip()
                 target_prof = get_user_profile(target_u) if target_u else None
@@ -1143,7 +1155,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 })
                 continue
 
-            # 5. Mesaj normal de chat / semnale prietenie / ping din text
             raw_text = data.get("text")
             text = raw_text.strip()[:MAX_TEXT] if isinstance(raw_text, str) else ""
             attachment = sanitize_attachment(data.get("attachment"))
@@ -1154,7 +1165,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             if not isinstance(time_str, str) or len(time_str) > 8:
                 time_str = time.strftime("%H:%M")
 
-            # Semnale de prietenie: rutare directă către destinatar
             friend_req_m = re.match(r"^\[FRIEND_REQ:([^\]]+)\]$", text)
             if friend_req_m:
                 target_user = friend_req_m.group(1).strip()
@@ -1181,7 +1191,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 })
                 continue
 
-            # Determinăm camera și textul curat
             explicit_room = data.get("room_code")
             parsed_room, clean_text = extract_room_and_text(text)
             if isinstance(explicit_room, str) and ROOM_CODE_RE.match(explicit_room.strip().upper()):
@@ -1215,7 +1224,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             now_ts = time.time()
             mentions = extract_mentions(clean_text)
 
-            # Persistăm mesajul în SQLite pentru istoric & ștergere sincronizată
             with closing(db()) as conn, conn:
                 conn.execute(
                     """INSERT OR REPLACE INTO messages (
@@ -1256,9 +1264,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             if attachment is not None:
                 payload_out["attachment"] = attachment
 
-            # Trimitem mesajul către toți ceilalți clienți conectați
             await broadcast_all(payload_out, exclude=websocket)
-            # Confirmăm expeditorului message_id-ul oficial salvat pe server
             await _send_safe(websocket, {
                 "type": "message_ack",
                 "client_temp_id": data.get("client_temp_id"),
@@ -1267,7 +1273,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 "created_at": now_ts,
             })
 
-            # Dacă s-au folosit mențiuni @username, trimitem notificări dedicate de ping
             if mentions:
                 for mentioned_user in mentions:
                     if mentioned_user.casefold() != name.casefold():
