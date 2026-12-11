@@ -40,7 +40,7 @@ DEFAULT_BANNER_COLOR = "#1f2430"
 ALLOWED_GRADIENT_MODES = {"none", "static", "animated"}
 ALLOWED_GRADIENT_EFFECTS = {"smooth", "pulse", "wave", "aurora"}
 
-app = FastAPI(title="MultiChat Realtime Server", version="2.3.0")
+app = FastAPI(title="MultiChat Realtime Server", version="2.4.0")
 
 # Conexiuni active: websocket -> {"name": str, "session_id": str, "rooms": set[str], "connected_at": float}
 clients: Dict[WebSocket, Dict[str, Any]] = {}
@@ -163,6 +163,18 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_to ON friendships(to_lower, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_friendships_from ON friendships(from_lower, status)")
+
+        # Membri per cameră (sursa unică de adevăr pentru lista/numărul de membri)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS room_members (
+                room_code TEXT NOT NULL,
+                user_lower TEXT NOT NULL,
+                username TEXT NOT NULL,
+                joined_at REAL NOT NULL,
+                PRIMARY KEY (room_code, user_lower)
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_lower)")
 
 
 init_db()
@@ -553,6 +565,52 @@ def _prune_room_history(conn: sqlite3.Connection, room_code: str) -> None:
                )""",
             (room_code, excess),
         )
+
+
+# ---------- Membri camere (SQLite) ----------
+
+def db_add_room_members(username: str, room_codes: List[str]) -> List[str]:
+    """Adaugă utilizatorul ca membru în camere. Returnează camerele în care e membru NOU."""
+    low = username.casefold()
+    now = time.time()
+    newly: List[str] = []
+    with closing(db()) as conn, conn:
+        for rc in room_codes:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO room_members (room_code, user_lower, username, joined_at) VALUES (?, ?, ?, ?)",
+                (rc, low, username, now),
+            )
+            if cur.rowcount > 0:
+                newly.append(rc)
+    return newly
+
+
+def db_remove_room_member(username: str, room_code: str) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "DELETE FROM room_members WHERE room_code = ? AND user_lower = ?",
+            (room_code, username.casefold()),
+        )
+
+
+def db_get_room_members(room_code: str) -> List[str]:
+    """Membri = cei înscriși în cameră + cei care au scris mesaje în ea (istoric existent)."""
+    with closing(db()) as conn:
+        rows = conn.execute(
+            """SELECT user_lower, username FROM room_members WHERE room_code = ?
+               UNION
+               SELECT sender_lower, sender_name FROM messages WHERE room_code = ?""",
+            (room_code, room_code),
+        ).fetchall()
+    unique: Dict[str, str] = {}
+    for r in rows:
+        unique.setdefault(str(r[0]), str(r[1]))
+    return sorted(unique.values(), key=lambda x: x.casefold())
+
+
+async def _announce_new_member(username: str, new_rooms: List[str]) -> None:
+    for rc in new_rooms:
+        await broadcast_to_room(rc, {"type": "room_member_joined", "room_code": rc, "username": username})
 
 
 # ---------- Funcții Prietenii (SQLite) ----------
@@ -1129,6 +1187,21 @@ async def get_room_messages(
     return {"room_code": code, "messages": items}
 
 
+@app.get("/rooms/{room_code}/members")
+async def get_room_members(
+    room_code: str,
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    """Lista membrilor unei camere (aceeași pentru toți utilizatorii)."""
+    await asyncio.to_thread(require_auth_user, authorization, token)
+    code = (room_code or "").strip().upper()
+    if not ROOM_CODE_RE.match(code):
+        raise HTTPException(400, "Cod de cameră invalid.")
+    members = await asyncio.to_thread(db_get_room_members, code)
+    return {"room_code": code, "members": members}
+
+
 @app.post("/messages/delete")
 async def delete_message_http(payload: DeleteMessagePayload):
     """Șterge un mesaj după ID și anunță doar clienții din camera respectivă."""
@@ -1534,6 +1607,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
         }
 
     print(f"{name} s-a conectat ({session_id}). Sockets active: {len(clients)}")
+    _new_rooms = await asyncio.to_thread(db_add_room_members, name, sorted(initial_rooms))
+    await _announce_new_member(name, _new_rooms)
 
     def _load_welcome_data():
         prof = get_user_profile(name)
@@ -1576,6 +1651,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                     async with state_lock:
                         if websocket in clients:
                             clients[websocket]["rooms"] = valid_rooms
+                    _nr = await asyncio.to_thread(db_add_room_members, name, sorted(valid_rooms))
+                    await _announce_new_member(name, _nr)
                 continue
 
             if msg_type == "join_room":
@@ -1584,6 +1661,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                     async with state_lock:
                         if websocket in clients:
                             clients[websocket]["rooms"].add(rc)
+                    _nr = await asyncio.to_thread(db_add_room_members, name, [rc])
+                    await _announce_new_member(name, _nr)
                 continue
 
             if msg_type == "leave_room":
@@ -1592,6 +1671,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                     async with state_lock:
                         if websocket in clients:
                             clients[websocket]["rooms"].discard(rc)
+                    await asyncio.to_thread(db_remove_room_member, name, rc)
                 continue
 
             if msg_type in ("delete_message", "message_delete"):
@@ -1730,6 +1810,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             async with state_lock:
                 if websocket in clients:
                     clients[websocket]["rooms"].add(room_code)
+            _nr = await asyncio.to_thread(db_add_room_members, name, [room_code])
+            await _announce_new_member(name, _nr)
 
             requested_id = str(data.get("id") or data.get("message_id") or "").strip()
             now_ts = time.time()
