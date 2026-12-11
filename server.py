@@ -21,6 +21,7 @@ MIN_PASSWORD = 6
 MAX_PASSWORD = 100
 MAX_TEXT = 1000
 MAX_AVATAR_B64 = 350_000
+MAX_ATTACHMENT_B64 = 2_600_000
 
 app = FastAPI()
 clients = {}   # websocket -> nume
@@ -148,6 +149,30 @@ def login(creds: Credentials):
     return {"name": row[0], "token": new_token(row[0])}
 
 
+def sanitize_attachment(raw_att):
+    if not isinstance(raw_att, dict):
+        return None
+    data_b64 = raw_att.get("data_b64")
+    if not isinstance(data_b64, str) or not data_b64.strip():
+        return None
+    clean_b64 = data_b64.strip()
+    if len(clean_b64) > MAX_ATTACHMENT_B64:
+        return None
+    kind = raw_att.get("kind")
+    if kind not in ("image", "gif"):
+        kind = "image"
+    att_name = raw_att.get("name")
+    if not isinstance(att_name, str):
+        att_name = ""
+    else:
+        att_name = att_name.strip()[:120]
+    return {
+        "kind": kind,
+        "name": att_name,
+        "data_b64": clean_b64,
+    }
+
+
 # ---------- chat ----------
 
 async def broadcast(message, exclude):
@@ -177,10 +202,13 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
                 data = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+            if not isinstance(data, dict):
                 continue
-            text = data["text"].strip()[:MAX_TEXT]
-            if not text:
+            raw_text = data.get("text")
+            text = raw_text.strip()[:MAX_TEXT] if isinstance(raw_text, str) else ""
+            attachment = sanitize_attachment(data.get("attachment"))
+            # Permite mesaje doar cu poză (fără text) sau doar cu text
+            if not text and not attachment:
                 continue
             time_str = data.get("time")
             if not isinstance(time_str, str) or len(time_str) > 8:
@@ -196,16 +224,16 @@ async def websocket_endpoint(websocket: WebSocket, token: str = ""):
             else:
                 avatar_b64 = avatar_b64.strip()
             # numele vine din cont, nu din mesaj, deci nu poate fi falsificat
-            message = json.dumps(
-                {
-                    "name": name,
-                    "display_name": display_name,
-                    "text": text,
-                    "time": time_str,
-                    "avatar_b64": avatar_b64,
-                },
-                ensure_ascii=False,
-            )
+            payload_out = {
+                "name": name,
+                "display_name": display_name,
+                "text": text,
+                "time": time_str,
+                "avatar_b64": avatar_b64,
+            }
+            if attachment is not None:
+                payload_out["attachment"] = attachment
+            message = json.dumps(payload_out, ensure_ascii=False)
             await broadcast(message, exclude=websocket)
     except WebSocketDisconnect:
         pass
