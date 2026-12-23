@@ -1,0 +1,80 @@
+<!doctype html><html lang="ro"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>GameStream</title><style>
+body{margin:0;background:#0d1017;color:#eee;font-family:sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+#login{display:flex;flex-direction:column;gap:12px;max-width:300px;margin:20vh auto}
+input,button{font-size:18px;padding:12px;border-radius:8px;border:0;text-align:center}
+#game{display:none;position:fixed;inset:0;background:#000}
+video{width:100%;height:100%;object-fit:contain}
+.b{position:absolute;width:52px;height:52px;padding:0;border-radius:50%;background:#fff3;color:#fff;font-size:13px}
+#joy{position:absolute;left:24px;bottom:24px;width:130px;height:130px;border-radius:50%;background:#fff2}
+#pad{position:absolute;right:0;top:60px;width:55%;bottom:0}
+#bar{position:absolute;top:6px;left:6px;right:6px;display:flex;gap:6px;justify-content:center}
+#bar button{font-size:13px;padding:8px;background:#fff3;color:#fff}
+</style></head><body>
+<div id="login"><h2>🎮 GameStream</h2><input id="code" inputmode="numeric" maxlength="8" placeholder="Cod de 8 cifre">
+<button id="go">Conectează-te</button><div id="st"></div></div>
+<div id="game"><video id="v" autoplay playsinline muted></video><div id="touch"><div id="pad"></div><div id="joy"></div></div>
+<div id="bar"><button id="snd">🔊 Sunet</button><button id="full">⛶ Ecran complet</button></div></div>
+<script>
+const $=id=>document.getElementById(id), v=$('v'), isTouch=matchMedia('(pointer:coarse)').matches;
+let pc, ch;
+const send=m=>{if(ch&&ch.readyState==='open')ch.send(JSON.stringify(m))};
+const key=(c,d)=>send({t:'k',c,d}), btn=(b,d)=>send({t:'b',b,d});
+
+$('go').onclick=async()=>{
+  $('st').textContent='Se conectează... (serverul poate dura ~1 min să pornească)';
+  const ice=await (await fetch('/ice')).json();
+  pc=new RTCPeerConnection({iceServers:ice});
+  const stream=new MediaStream();
+  pc.ontrack=e=>{stream.addTrack(e.track);v.srcObject=stream;if(e.receiver.playoutDelayHint!==undefined)e.receiver.playoutDelayHint=0};
+  pc.addTransceiver('video',{direction:'recvonly'});
+  pc.addTransceiver('audio',{direction:'recvonly'});
+  ch=pc.createDataChannel('input');
+  ch.onopen=()=>{$('login').style.display='none';$('game').style.display='block'};
+  pc.onconnectionstatechange=()=>{if(['failed','closed','disconnected'].includes(pc.connectionState)){
+    $('game').style.display='none';$('login').style.display='flex';$('st').textContent='Deconectat'}};
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(r=>{if(pc.iceGatheringState==='complete')return r();
+    pc.onicegatheringstatechange=()=>pc.iceGatheringState==='complete'&&r();setTimeout(r,3000)});
+  const ws=new WebSocket(location.origin.replace('http','ws')+'/ws/view/'+$('code').value.trim());
+  ws.onopen=()=>{ws.send(JSON.stringify({type:'offer',sdp:pc.localDescription.sdp}));$('st').textContent='Acceptă conexiunea pe PC...'};
+  ws.onmessage=async e=>{const m=JSON.parse(e.data);
+    if(m.type==='answer')await pc.setRemoteDescription(m);else $('st').textContent=m.reason;ws.close()};
+};
+$('snd').onclick=()=>{v.muted=!v.muted;v.play()};
+$('full').onclick=async()=>{try{await $('game').requestFullscreen();await screen.orientation.lock('landscape')}catch(e){}
+  try{await navigator.keyboard.lock(['Escape'])}catch(e){}};
+
+// ---- Calculator: tastatură + mouse (click pe video = mouse blocat, ideal pentru FPS) ----
+onkeydown=e=>{if($('game').style.display==='block'){e.preventDefault();if(!e.repeat)key(e.code,1)}};
+onkeyup=e=>key(e.code,0);
+onblur=()=>send({t:'reset'});
+if(!isTouch){
+  $('touch').style.display='none';
+  v.onmousedown=e=>{if(!document.pointerLockElement)v.requestPointerLock();btn(e.button,1)};
+  onmouseup=e=>btn(e.button,0);
+  onmousemove=e=>{if(document.pointerLockElement)send({t:'m',x:e.movementX,y:e.movementY})};
+  onwheel=e=>send({t:'w',d:-Math.sign(e.deltaY)});
+  oncontextmenu=e=>e.preventDefault();
+}
+// ---- Telefon: joystick (WASD), zonă de privit (mouse), butoane ----
+function hold(el,down,move,up){
+  el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);down(e)};
+  el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId))move(e)};
+  el.onpointerup=el.onpointercancel=up;
+}
+let held={};
+function joy(x,y){const want={KeyW:y<-25,KeyS:y>25,KeyA:x<-25,KeyD:x>25};
+  for(const k in want)if(want[k]!==!!held[k]){held[k]=want[k];key(k,+want[k])}}
+const jm=e=>{const r=$('joy').getBoundingClientRect();joy(e.clientX-r.x-65,e.clientY-r.y-65)};
+hold($('joy'),jm,jm,()=>joy(0,0));
+let last;
+hold($('pad'),e=>last=e,e=>{send({t:'m',x:(e.clientX-last.clientX)*2,y:(e.clientY-last.clientY)*2});last=e},()=>{});
+[['🔫','b0',24,100],['🎯','b2',90,150],['␣','Space',24,24],['⇧','ShiftLeft',90,40],['Ctrl','ControlLeft',156,24],
+ ['E','KeyE',156,90],['R','KeyR',24,176],['F','KeyF',90,215],['Esc','Escape',-1,0],['1','Digit1',-1,1],['2','Digit2',-1,2],['3','Digit3',-1,3]]
+.forEach(([label,c,r,b])=>{const el=document.createElement('button');el.className='b';el.textContent=label;
+  if(r<0){el.style.left=(10+b*58)+'px';el.style.top='52px'}else{el.style.right=r+'px';el.style.bottom=b+'px'}
+  const f=d=>c[0]==='b'&&c.length===2?btn(+c[1],d):key(c,d);
+  hold(el,()=>f(1),()=>{},()=>f(0));$('touch').appendChild(el)});
+</script></body></html>
