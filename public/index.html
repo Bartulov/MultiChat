@@ -1,0 +1,65 @@
+<!DOCTYPE html><html lang="ro"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>Joc stream</title>
+<style>
+body{margin:0;background:#000;color:#fff;font-family:system-ui;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+video{position:fixed;width:100%;height:100%;object-fit:contain}
+#info{position:fixed;top:10px;width:100%;text-align:center}
+#cod{font-size:34px;letter-spacing:4px}
+button{position:fixed;background:#ffffff33;color:#fff;border:1px solid #fff8;border-radius:50%;width:58px;height:58px;touch-action:none}
+#bara{right:8px;top:8px;width:auto;height:36px;border-radius:8px}
+.off button[data-k],.off button[data-m]{display:none}
+</style></head><body class="off">
+<video id="v" autoplay playsinline muted></video>
+<div id="info">Scrie codul în programul de pe PC:<div id="cod"></div><div id="st">Se conectează...</div></div>
+<button id="bara">Controale</button>
+<button data-k="w" style="left:76px;bottom:140px">W</button>
+<button data-k="a" style="left:14px;bottom:78px">A</button>
+<button data-k="s" style="left:76px;bottom:16px">S</button>
+<button data-k="d" style="left:138px;bottom:78px">D</button>
+<button data-k="space" style="right:80px;bottom:16px">Salt</button>
+<button data-k="e" style="right:14px;bottom:78px">E</button>
+<button data-k="r" style="right:80px;bottom:140px">R</button>
+<button data-k="shift" style="right:146px;bottom:78px">Shift</button>
+<button data-k="esc" style="left:8px;top:8px">Esc</button>
+<button data-m="left" style="right:14px;bottom:200px">Clic S</button>
+<button data-m="right" style="right:80px;bottom:230px">Clic D</button>
+<script>
+const alfabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const code = [...crypto.getRandomValues(new Uint8Array(8))].map(n => alfabet[n % 32]).join('');
+cod.textContent = code;
+const ws = new WebSocket(location.origin.replace('http', 'ws'));
+let pc, dc;
+const trimite = o => dc?.readyState === 'open' && dc.send(JSON.stringify(o));
+ws.onopen = () => { ws.send(JSON.stringify({type:'join', role:'phone', code})); st.textContent = 'Aștept calculatorul...'; };
+ws.onclose = () => { if (pc?.connectionState !== 'connected') st.textContent = 'Deconectat. Reîncarcă pagina.'; };
+ws.onmessage = async e => {
+  const m = JSON.parse(e.data);
+  if (m.type === 'ready') {
+    st.textContent = 'PC găsit, pornesc imaginea...';
+    pc = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    pc.addTransceiver('video', {direction:'recvonly'});
+    dc = pc.createDataChannel('input');
+    pc.ontrack = ev => v.srcObject = new MediaStream([ev.track]);
+    pc.onconnectionstatechange = () => {
+      info.hidden = pc.connectionState === 'connected';
+      if (pc.connectionState === 'failed') st.textContent = 'Conexiune eșuată. Încearcă pe același Wi-Fi.';
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    if (pc.iceGatheringState !== 'complete') await new Promise(ok => {
+      pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && ok(); setTimeout(ok, 3000); });
+    ws.send(JSON.stringify({type:'offer', sdp:pc.localDescription.sdp}));
+  } else if (m.type === 'answer') pc.setRemoteDescription(m);
+  else if (m.type === 'error') st.textContent = m.text;
+};
+bara.onclick = () => { document.body.classList.toggle('off'); document.documentElement.requestFullscreen?.(); };
+for (const b of document.querySelectorAll('[data-k],[data-m]')) {
+  const pune = jos => trimite(b.dataset.k ? {k:b.dataset.k, jos} : {m:b.dataset.m, jos});
+  b.onpointerdown = () => pune(true);
+  b.onpointerup = b.onpointercancel = () => pune(false);
+}
+// trage cu degetul pe imagine = mișcă mouse-ul
+let p;
+v.onpointerdown = e => p = e;
+v.onpointermove = e => { if (p && e.pointerId === p.pointerId) { trimite({dx:(e.clientX-p.clientX)*2, dy:(e.clientY-p.clientY)*2}); p = e; } };
+v.onpointerup = v.onpointercancel = () => p = null;
+</script></body></html>
